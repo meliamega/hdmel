@@ -1,0 +1,10 @@
+{
+  "name": "Remix PackSheet — Scan Barcode \u0026 Serah Terima Kurir",
+  "description": "Aplikasi spreadsheet scan barcode seperti Excel untuk memproses pesanan yang sudah di-packing dan serah terima scan kepada kurir.",
+  "requestFramePermissions": [
+    "camera"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
