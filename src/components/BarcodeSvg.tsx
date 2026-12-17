@@ -32,8 +32,8 @@ export function BarcodeSvg({
         displayValue,
         fontSize,
         font: 'JetBrains Mono, monospace',
-        margin: 4,
-        background: 'transparent',
+        margin: 12,
+        background: '#ffffff',
         lineColor: '#0f172a',
       });
     } catch {

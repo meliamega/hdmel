@@ -21,23 +21,53 @@ import {
   X,
 } from 'lucide-react';
 
-import { PaymentType, getCourierTheme } from '../types/packing';
+import { PaymentType, formatWeightLabel, getCourierTheme, normalizeTrackingKey } from '../types/packing';
+import { playErrorBeep } from '../utils/audio';
+import {
+  ScannedLabelVisionResult,
+  analyzeShippingLabelImage,
+  captureVideoFrameBase64,
+  fileToCompressedBase64,
+} from '../utils/labelVision';
+
+export interface ScanDefaultsPayload {
+  recipientName?: string;
+  weightGrams?: number;
+  itemSummary?: string;
+  paymentType?: PaymentType;
+  codAmount?: number;
+}
 
 export interface ScanFeedback {
   outcome: 'success' | 'duplicate' | 'error';
   message: string;
+  orderId?: string;
   trackingNumber?: string;
   courier?: string;
   recipientName?: string;
+  weightGrams?: number;
   paymentType?: PaymentType;
   codAmount?: number;
+  needsLabelEnrichment?: boolean;
 }
 
 interface CameraScannerModalProps {
   isOpen: boolean;
   title: string;
   subtitle: string;
-  onScan: (code: string) => ScanFeedback | void;
+  lockNotice?: string | null;
+  soundEnabled?: boolean;
+  onScan: (code: string, scanDefaults?: ScanDefaultsPayload) => ScanFeedback | void;
+  onEnrichOrder?: (
+    orderId: string,
+    patch: {
+      recipientName?: string;
+      weightGrams?: number;
+      itemSummary?: string;
+      paymentType?: PaymentType;
+      codAmount?: number;
+    }
+  ) => void;
   onClose: () => void;
 }
 
@@ -74,6 +104,18 @@ const SUPPORTED_ZXING_FORMATS: BarcodeFormat[] = [
   BarcodeFormat.PDF_417,
 ];
 
+const ONE_D_ZXING_FORMATS: BarcodeFormat[] = [
+  BarcodeFormat.CODE_128,
+  BarcodeFormat.CODE_39,
+  BarcodeFormat.CODE_93,
+  BarcodeFormat.CODABAR,
+  BarcodeFormat.EAN_13,
+  BarcodeFormat.EAN_8,
+  BarcodeFormat.ITF,
+  BarcodeFormat.UPC_A,
+  BarcodeFormat.UPC_E,
+];
+
 const NATIVE_FORMATS = [
   'code_128',
   'code_39',
@@ -89,10 +131,12 @@ const NATIVE_FORMATS = [
   'pdf417',
 ];
 
-function createZXingReader(): MultiFormatReader {
+function createZXingReader(formats: BarcodeFormat[], tryHarder: boolean): MultiFormatReader {
   const hints = new Map<DecodeHintType, unknown>();
-  hints.set(DecodeHintType.TRY_HARDER, true);
-  hints.set(DecodeHintType.POSSIBLE_FORMATS, SUPPORTED_ZXING_FORMATS);
+  if (tryHarder) {
+    hints.set(DecodeHintType.TRY_HARDER, true);
+  }
+  hints.set(DecodeHintType.POSSIBLE_FORMATS, formats);
   const reader = new MultiFormatReader();
   reader.setHints(hints);
   return reader;
@@ -136,14 +180,19 @@ function drawRegionWithQuietZone(
     rotateRad?: number;
   }
 ): boolean {
-  const pad = 16;
+  const pad = 14;
   const rotate = options?.rotateRad ?? 0;
   const isRotatedQuarterTurn = Math.abs(Math.abs(rotate) - Math.PI / 2) < 0.01;
   const canvasW = (isRotatedQuarterTurn ? outH : outW) + pad * 2;
   const canvasH = (isRotatedQuarterTurn ? outW : outH) + pad * 2;
 
-  canvas.width = Math.max(32, Math.round(canvasW));
-  canvas.height = Math.max(32, Math.round(canvasH));
+  if (canvas.width !== Math.max(32, Math.round(canvasW))) {
+    canvas.width = Math.max(32, Math.round(canvasW));
+  }
+  if (canvas.height !== Math.max(32, Math.round(canvasH))) {
+    canvas.height = Math.max(32, Math.round(canvasH));
+  }
+
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) return false;
 
@@ -160,9 +209,9 @@ function drawRegionWithQuietZone(
     ctx.scale(-1, 1);
   }
   if (options?.highContrast) {
-    ctx.filter = 'grayscale(1) contrast(1.55) brightness(1.06)';
+    ctx.filter = 'grayscale(1) contrast(1.5) brightness(1.05)';
   }
-  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingEnabled = false;
   ctx.drawImage(source, sx, sy, sw, sh, -outW / 2, -outH / 2, outW, outH);
   ctx.restore();
   return true;
@@ -172,20 +221,28 @@ export function CameraScannerModal({
   isOpen,
   title,
   subtitle,
+  lockNotice,
+  soundEnabled = true,
   onScan,
+  onEnrichOrder,
   onClose,
 }: CameraScannerModalProps) {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [lastScanned, setLastScanned] = useState<{
+    orderId?: string;
     code: string;
     outcome: 'success' | 'duplicate' | 'error';
     message: string;
     courier?: string;
     recipientName?: string;
+    weightGrams?: number;
     paymentType?: PaymentType;
     codAmount?: number;
+    isEnrichingLabel?: boolean;
+    labelEnriched?: boolean;
   } | null>(null);
   const [isStarting, setIsStarting] = useState(false);
+  const [isCapturingManual, setIsCapturingManual] = useState(false);
   const [streamResolution, setStreamResolution] = useState<string>('');
   const [cameras, setCameras] = useState<CameraDeviceInfo[]>([]);
   const [selectedCameraId, setSelectedCameraId] = useState<string>('');
@@ -197,18 +254,27 @@ export function CameraScannerModal({
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
-  const frameCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const cropCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const stripCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const workCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const manualInputRef = useRef<HTMLInputElement | null>(null);
-  const readerRef = useRef<MultiFormatReader | null>(null);
+  const fast1DReaderRef = useRef<MultiFormatReader | null>(null);
+  const fullReaderRef = useRef<MultiFormatReader | null>(null);
   const nativeDetectorRef = useRef<NativeBarcodeDetectorLike | null>(null);
   const onScanRef = useRef(onScan);
   onScanRef.current = onScan;
+  const onEnrichOrderRef = useRef(onEnrichOrder);
+  onEnrichOrderRef.current = onEnrichOrder;
   const lastScanTimeRef = useRef<{ code: string; time: number }>({ code: '', time: 0 });
   const tickCountRef = useRef(0);
   const isDecodingRef = useRef(false);
+  const isEnrichingRef = useRef(false);
+  const enrichQueueRef = useRef<
+    Array<{
+      orderId: string;
+      scannedTracking: string;
+      framePayload: { imageBase64: string; mimeType: string };
+    }>
+  >([]);
 
   const stopStream = useCallback(() => {
     if (streamRef.current) {
@@ -223,31 +289,151 @@ export function CameraScannerModal({
     setStreamResolution('');
   }, []);
 
-  const processScannedCode = useCallback((rawText: string, bypassCooldown = false) => {
-    const cleaned = rawText.trim().toUpperCase();
-    if (!cleaned) return;
-    const now = Date.now();
-    if (
-      !bypassCooldown &&
-      lastScanTimeRef.current.code === cleaned &&
-      now - lastScanTimeRef.current.time < 1500
-    ) {
-      return;
-    }
-    lastScanTimeRef.current = { code: cleaned, time: now };
-    const feedback = onScanRef.current(cleaned);
-    setLastScanned({
-      code: feedback?.trackingNumber ?? cleaned,
-      outcome: feedback?.outcome ?? 'success',
-      message: feedback?.message ?? `Berhasil memindai: ${cleaned}`,
-      courier: feedback?.courier,
-      recipientName: feedback?.recipientName,
-      paymentType: feedback?.paymentType,
-      codAmount: feedback?.codAmount,
-    });
-  }, []);
+  const buildVisionDefaults = useCallback(
+    (vision: ScannedLabelVisionResult | null, scannedCode?: string): ScanDefaultsPayload | undefined => {
+      if (!vision) return undefined;
+      if (scannedCode && vision.trackingNumber) {
+        const scannedKey = normalizeTrackingKey(scannedCode);
+        const visionKey = normalizeTrackingKey(vision.trackingNumber);
+        if (scannedKey.length >= 5 && visionKey.length >= 5 && scannedKey !== visionKey) {
+          return undefined;
+        }
+      }
+      const defaults: ScanDefaultsPayload = {};
+      if (vision.recipientName) defaults.recipientName = vision.recipientName;
+      if (vision.weightGrams > 0) defaults.weightGrams = vision.weightGrams;
+      if (vision.itemSummary) defaults.itemSummary = vision.itemSummary;
+      if (vision.paymentType === 'cod' || vision.paymentType === 'non_cod') {
+        defaults.paymentType = vision.paymentType;
+      }
+      if (vision.codAmount > 0) defaults.codAmount = vision.codAmount;
+      return Object.keys(defaults).length > 0 ? defaults : undefined;
+    },
+    []
+  );
 
-  // Initialize native BarcodeDetector using only formats supported by this browser/OS
+  const drainEnrichQueue = useCallback(async () => {
+    if (isEnrichingRef.current) return;
+    isEnrichingRef.current = true;
+    try {
+      while (enrichQueueRef.current.length > 0) {
+        const job = enrichQueueRef.current.shift();
+        if (!job || !onEnrichOrderRef.current) continue;
+        const { orderId, scannedTracking, framePayload } = job;
+        setLastScanned((prev) =>
+          prev && prev.orderId === orderId ? { ...prev, isEnrichingLabel: true } : prev
+        );
+        try {
+          const vision = await analyzeShippingLabelImage(framePayload);
+          const patch = buildVisionDefaults(vision, scannedTracking);
+          if (patch && onEnrichOrderRef.current) {
+            onEnrichOrderRef.current(orderId, patch);
+            setLastScanned((prev) => {
+              if (!prev || prev.orderId !== orderId) return prev;
+              const nextName = patch.recipientName ?? prev.recipientName;
+              const nextWeight = patch.weightGrams ?? prev.weightGrams;
+              const nextPayType = patch.paymentType ?? prev.paymentType;
+              const nextCodAmount = patch.codAmount ?? prev.codAmount;
+              return {
+                ...prev,
+                recipientName: nextName,
+                weightGrams: nextWeight,
+                paymentType: nextPayType,
+                codAmount: nextCodAmount,
+                isEnrichingLabel: false,
+                labelEnriched: Boolean(patch.recipientName || patch.weightGrams),
+                message: `Tercatat: ${prev.code} · ${prev.courier ?? ''} · ${nextName || 'Pelanggan'} · ${formatWeightLabel(nextWeight)}.`,
+              };
+            });
+          } else {
+            setLastScanned((prev) =>
+              prev && prev.orderId === orderId ? { ...prev, isEnrichingLabel: false } : prev
+            );
+          }
+        } catch {
+          setLastScanned((prev) =>
+            prev && prev.orderId === orderId ? { ...prev, isEnrichingLabel: false } : prev
+          );
+        }
+      }
+    } finally {
+      isEnrichingRef.current = false;
+    }
+  }, [buildVisionDefaults]);
+
+  const enrichOrderInBackground = useCallback(
+    async (
+      orderId: string,
+      scannedTracking: string,
+      framePayload: { imageBase64: string; mimeType: string }
+    ) => {
+      if (!onEnrichOrderRef.current) return;
+      if (enrichQueueRef.current.some((item) => item.orderId === orderId)) return;
+      if (enrichQueueRef.current.length >= 3) {
+        enrichQueueRef.current.shift();
+      }
+      enrichQueueRef.current.push({ orderId, scannedTracking, framePayload });
+      setLastScanned((prev) =>
+        prev && prev.orderId === orderId ? { ...prev, isEnrichingLabel: true } : prev
+      );
+      void drainEnrichQueue();
+    },
+    [drainEnrichQueue]
+  );
+
+  const processScannedCode = useCallback(
+    (
+      rawText: string,
+      bypassCooldown = false,
+      scanDefaults?: ScanDefaultsPayload,
+      options?: { enrichFromLiveVideo?: boolean; labelEnriched?: boolean }
+    ) => {
+      const cleaned = rawText.trim().toUpperCase();
+      if (!cleaned) return;
+      const now = Date.now();
+      if (
+        !bypassCooldown &&
+        lastScanTimeRef.current.code === cleaned &&
+        now - lastScanTimeRef.current.time < 1400
+      ) {
+        return;
+      }
+      lastScanTimeRef.current = { code: cleaned, time: now };
+      const feedback = onScanRef.current(cleaned, scanDefaults);
+      const orderId = feedback?.orderId;
+      const resolvedCode = feedback?.trackingNumber ?? cleaned;
+
+      setLastScanned({
+        orderId,
+        code: resolvedCode,
+        outcome: feedback?.outcome ?? 'success',
+        message: feedback?.message ?? `Berhasil memindai: ${cleaned}`,
+        courier: feedback?.courier,
+        recipientName: feedback?.recipientName,
+        weightGrams: feedback?.weightGrams,
+        paymentType: feedback?.paymentType,
+        codAmount: feedback?.codAmount,
+        labelEnriched: options?.labelEnriched,
+      });
+
+      if (
+        options?.enrichFromLiveVideo &&
+        onEnrichOrderRef.current &&
+        feedback?.outcome === 'success' &&
+        orderId &&
+        feedback.needsLabelEnrichment &&
+        videoRef.current
+      ) {
+        const snapshot = captureVideoFrameBase64(videoRef.current, 960, 0.78);
+        if (snapshot) {
+          void enrichOrderInBackground(orderId, resolvedCode, snapshot);
+        }
+      }
+    },
+    [enrichOrderInBackground]
+  );
+
+  // Initialize native BarcodeDetector + lightweight/full ZXing readers once
   useEffect(() => {
     let active = true;
     const initDetector = async () => {
@@ -280,7 +466,8 @@ export function CameraScannerModal({
       }
     };
     void initDetector();
-    readerRef.current = createZXingReader();
+    fast1DReaderRef.current = createZXingReader(ONE_D_ZXING_FORMATS, true);
+    fullReaderRef.current = createZXingReader(SUPPORTED_ZXING_FORMATS, true);
     return () => {
       active = false;
     };
@@ -309,6 +496,7 @@ export function CameraScannerModal({
       if (e.key === 'Enter' || e.key === 'Tab') {
         if (buffer.trim().length >= 4) {
           e.preventDefault();
+          e.stopPropagation();
           const code = buffer.trim();
           buffer = '';
           processScannedCode(code, true);
@@ -323,11 +511,11 @@ export function CameraScannerModal({
       }
     };
 
-    window.addEventListener('keydown', handleModalKeyDown);
-    return () => window.removeEventListener('keydown', handleModalKeyDown);
+    window.addEventListener('keydown', handleModalKeyDown, { capture: true });
+    return () => window.removeEventListener('keydown', handleModalKeyDown, { capture: true });
   }, [isOpen, processScannedCode]);
 
-  // Start camera stream directly with Full-HD -> HD fallback + continuous autofocus
+  // Start camera stream quickly with 720p target (fast open, crisp barcode edges)
   useEffect(() => {
     if (!isOpen) {
       stopStream();
@@ -347,7 +535,7 @@ export function CameraScannerModal({
       if (!navigator.mediaDevices?.getUserMedia) {
         setIsStarting(false);
         setErrorMsg(
-          'Browser tidak mendukung akses kamera. Gunakan Scan dari Foto atau input resi manual/USB di bawah.'
+          'Browser tidak mendukung akses kamera. Gunakan Foto atau input resi manual/USB di bawah.'
         );
         return;
       }
@@ -359,7 +547,6 @@ export function CameraScannerModal({
           : { facingMode: { ideal: facingMode } };
 
         const constraintAttempts: MediaTrackConstraints[] = [
-          { ...baseTarget, width: { ideal: 1920 }, height: { ideal: 1080 } },
           { ...baseTarget, width: { ideal: 1280 }, height: { ideal: 720 } },
           baseTarget,
         ];
@@ -438,8 +625,9 @@ export function CameraScannerModal({
               ? err.message
               : 'Kamera tidak tersedia atau izin kamera ditolak.';
           setErrorMsg(
-            `Kamera belum aktif (${msg}). Pastikan izin kamera diizinkan di browser, atau gunakan Scan dari Foto / input resi di bawah.`
+            `Kamera belum aktif (${msg}). Pastikan izin kamera diizinkan, atau gunakan Foto / input resi di bawah.`
           );
+          window.setTimeout(() => manualInputRef.current?.focus(), 60);
         }
       }
     };
@@ -452,47 +640,69 @@ export function CameraScannerModal({
     };
   }, [isOpen, selectedCameraId, facingMode, retryToken, stopStream]);
 
-  // Core multi-pass decoder on a source canvas/video
-  const decodeCurrentVideoFrame = useCallback(
-    async (exhaustive: boolean): Promise<string | null> => {
-      const video = videoRef.current;
-      if (!video || video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
-        return null;
-      }
+  // Lightweight single-pass-per-tick decoder so preview stays silky-smooth without UI lag
+  const decodeLightweightTick = useCallback(async (): Promise<string | null> => {
+    const video = videoRef.current;
+    if (!video || video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
+      return null;
+    }
 
-      const vw = video.videoWidth;
-      const vh = video.videoHeight;
-      if (!streamResolution) {
-        setStreamResolution(`${vw}×${vh}`);
-      }
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
 
-      // 1. Native BarcodeDetector directly on live <video> (GPU speed, full sensor res)
-      if (nativeDetectorRef.current) {
-        try {
-          const barcodes = await nativeDetectorRef.current.detect(video);
-          const hit = barcodes.find((b) => b.rawValue && b.rawValue.trim().length > 0);
-          if (hit?.rawValue) {
-            return hit.rawValue.trim();
-          }
-        } catch {
-          // Fall through to canvas + ZXing
+    // 1. Hardware-accelerated native BarcodeDetector on live <video> (~2-4ms)
+    const hasNative = Boolean(nativeDetectorRef.current);
+    if (nativeDetectorRef.current) {
+      try {
+        const barcodes = await nativeDetectorRef.current.detect(video);
+        const hit = barcodes.find((b) => b.rawValue && b.rawValue.trim().length > 0);
+        if (hit?.rawValue) {
+          return hit.rawValue.trim();
         }
+      } catch {
+        // Fall through to ZXing
       }
+    }
 
-      const reader = readerRef.current ?? createZXingReader();
-      readerRef.current = reader;
-      tickCountRef.current += 1;
-      const tick = tickCountRef.current;
+    tickCountRef.current += 1;
+    const tick = tickCountRef.current;
 
-      // 2. Guide-box region cropped at full native sensor resolution with 16px white quiet zone
-      const guideX = Math.round(vw * 0.08);
-      const guideY = Math.round(vh * 0.22);
-      const guideW = Math.max(120, Math.round(vw * 0.84));
-      const guideH = Math.max(80, Math.round(vh * 0.56));
-      const upscaleGuide = guideW < 960 ? 960 / guideW : 1;
-      const cropCanvas = cropCanvasRef.current ?? document.createElement('canvas');
-      cropCanvasRef.current = cropCanvas;
+    // If native BarcodeDetector is available, only run ZXing fallback every 2nd tick to keep CPU near zero
+    if (hasNative && tick % 2 === 1) {
+      return null;
+    }
 
+    const fast1D = fast1DReaderRef.current ?? createZXingReader(ONE_D_ZXING_FORMATS, true);
+    fast1DReaderRef.current = fast1D;
+    const fullReader = fullReaderRef.current ?? createZXingReader(SUPPORTED_ZXING_FORMATS, true);
+    fullReaderRef.current = fullReader;
+
+    const workCanvas = workCanvasRef.current ?? document.createElement('canvas');
+    workCanvasRef.current = workCanvas;
+
+    const guideX = Math.round(vw * 0.08);
+    const guideY = Math.round(vh * 0.23);
+    const guideW = Math.max(120, Math.round(vw * 0.84));
+    const guideH = Math.max(80, Math.round(vh * 0.54));
+    const targetGuideW = Math.min(760, Math.max(560, guideW));
+    const targetGuideH = Math.round((guideH / guideW) * targetGuideW);
+
+    // Rotate 1 lightweight strategy per tick (including full-frame pass so off-center barcodes also scan)
+    const step = tick % 6;
+
+    if (step === 0 || step === 2) {
+      // Fast 1D strip along the laser guide
+      const stripX = Math.round(vw * 0.06);
+      const stripY = Math.round(vh * 0.34);
+      const stripW = Math.max(120, Math.round(vw * 0.88));
+      const stripH = Math.max(60, Math.round(vh * 0.32));
+      const outW = Math.min(860, Math.max(660, stripW));
+      const outH = Math.round((stripH / stripW) * outW);
+      if (drawRegionWithQuietZone(video, stripX, stripY, stripW, stripH, workCanvas, outW, outH)) {
+        return tryDecodeCanvasZXing(fast1D, workCanvas, step === 2, false);
+      }
+    } else if (step === 1) {
+      // Guide box supporting QR / PDF417 / DataMatrix / 1D
       if (
         drawRegionWithQuietZone(
           video,
@@ -500,212 +710,207 @@ export function CameraScannerModal({
           guideY,
           guideW,
           guideH,
-          cropCanvas,
-          Math.round(guideW * upscaleGuide),
-          Math.round(guideH * upscaleGuide)
+          workCanvas,
+          targetGuideW,
+          targetGuideH
         )
       ) {
-        if (nativeDetectorRef.current) {
-          try {
-            const hits = await nativeDetectorRef.current.detect(cropCanvas);
-            const hit = hits.find((b) => b.rawValue && b.rawValue.trim().length > 0);
-            if (hit?.rawValue) return hit.rawValue.trim();
-          } catch {
-            // Continue to ZXing
-          }
-        }
-
-        const guideHit =
-          tryDecodeCanvasZXing(reader, cropCanvas, false, false) ??
-          tryDecodeCanvasZXing(reader, cropCanvas, true, false);
-        if (guideHit) return guideHit;
+        return tryDecodeCanvasZXing(fullReader, workCanvas, false, false);
       }
-
-      // 3. Focused horizontal strip along the red laser line with contrast boost (ideal for 1D Code 128)
-      const stripX = Math.round(vw * 0.06);
-      const stripY = Math.round(vh * 0.34);
-      const stripW = Math.max(120, Math.round(vw * 0.88));
-      const stripH = Math.max(64, Math.round(vh * 0.32));
-      const upscaleStrip = stripW < 1100 ? 1100 / stripW : 1;
-      const stripCanvas = stripCanvasRef.current ?? document.createElement('canvas');
-      stripCanvasRef.current = stripCanvas;
-
+    } else if (step === 3) {
+      // Vertical 90-degree rotated center crop
       if (
         drawRegionWithQuietZone(
           video,
-          stripX,
-          stripY,
-          stripW,
-          stripH,
-          stripCanvas,
-          Math.round(stripW * upscaleStrip),
-          Math.round(stripH * upscaleStrip),
-          { highContrast: true }
+          guideX,
+          guideY,
+          guideW,
+          guideH,
+          workCanvas,
+          targetGuideW,
+          targetGuideH,
+          { rotateRad: Math.PI / 2 }
         )
       ) {
-        const stripHit =
-          tryDecodeCanvasZXing(reader, stripCanvas, true, false) ??
-          tryDecodeCanvasZXing(reader, stripCanvas, false, false);
-        if (stripHit) return stripHit;
+        return tryDecodeCanvasZXing(fast1D, workCanvas, true, false);
       }
-
-      // 4. Rotational, mirrored (front webcam), inverted, and full-frame passes
-      const runPass = (passIdx: number): string | null => {
-        if (passIdx === 0) {
-          const scale = vw > 1280 ? 1280 / vw : 1;
-          const frameCanvas = frameCanvasRef.current ?? document.createElement('canvas');
-          frameCanvasRef.current = frameCanvas;
-          if (
-            drawRegionWithQuietZone(
-              video,
-              0,
-              0,
-              vw,
-              vh,
-              frameCanvas,
-              Math.round(vw * scale),
-              Math.round(vh * scale)
-            )
-          ) {
-            return (
-              tryDecodeCanvasZXing(reader, frameCanvas, false, false) ??
-              tryDecodeCanvasZXing(reader, frameCanvas, true, false)
-            );
-          }
-        } else if (passIdx === 1) {
-          if (
-            drawRegionWithQuietZone(
-              video,
-              guideX,
-              guideY,
-              guideW,
-              guideH,
-              cropCanvas,
-              Math.min(1100, guideW),
-              Math.min(700, guideH),
-              { highContrast: true, rotateRad: Math.PI / 2 }
-            )
-          ) {
-            return (
-              tryDecodeCanvasZXing(reader, cropCanvas, true, false) ??
-              tryDecodeCanvasZXing(reader, cropCanvas, false, false)
-            );
-          }
-        } else if (passIdx === 2) {
-          // Horizontal mirror handles laptop selfie cameras that mirror video, plus 270 deg
-          if (
-            drawRegionWithQuietZone(
-              video,
-              guideX,
-              guideY,
-              guideW,
-              guideH,
-              cropCanvas,
-              Math.round(guideW * upscaleGuide),
-              Math.round(guideH * upscaleGuide),
-              { highContrast: true, mirrorX: true }
-            )
-          ) {
-            const mirrorHit =
-              tryDecodeCanvasZXing(reader, cropCanvas, true, false) ??
-              tryDecodeCanvasZXing(reader, cropCanvas, false, false);
-            if (mirrorHit) return mirrorHit;
-          }
-          if (
-            drawRegionWithQuietZone(
-              video,
-              guideX,
-              guideY,
-              guideW,
-              guideH,
-              cropCanvas,
-              Math.min(1100, guideW),
-              Math.min(700, guideH),
-              { highContrast: true, rotateRad: -Math.PI / 2 }
-            )
-          ) {
-            return tryDecodeCanvasZXing(reader, cropCanvas, true, false);
-          }
-        } else if (passIdx === 3) {
-          if (
-            drawRegionWithQuietZone(
-              video,
-              stripX,
-              stripY,
-              stripW,
-              stripH,
-              stripCanvas,
-              Math.round(stripW * upscaleStrip),
-              Math.round(stripH * upscaleStrip),
-              { highContrast: true }
-            )
-          ) {
-            return (
-              tryDecodeCanvasZXing(reader, stripCanvas, true, true) ??
-              tryDecodeCanvasZXing(reader, stripCanvas, false, true)
-            );
-          }
-        }
-        return null;
-      };
-
-      if (exhaustive) {
-        for (let p = 0; p < 4; p += 1) {
-          const hit = runPass(p);
-          if (hit) return hit;
-        }
-        return null;
+    } else if (step === 4) {
+      // Mirrored pass (for front laptop cameras) or inverted pass
+      const isFrontCam = facingMode === 'user';
+      if (
+        drawRegionWithQuietZone(
+          video,
+          guideX,
+          guideY,
+          guideW,
+          guideH,
+          workCanvas,
+          targetGuideW,
+          targetGuideH,
+          { mirrorX: isFrontCam }
+        )
+      ) {
+        return tryDecodeCanvasZXing(fullReader, workCanvas, true, !isFrontCam);
       }
+    } else {
+      // Full-frame pass for barcodes positioned outside the center guide
+      const fullW = Math.min(960, vw);
+      const fullH = Math.round((vh / vw) * fullW);
+      if (drawRegionWithQuietZone(video, 0, 0, vw, vh, workCanvas, fullW, fullH)) {
+        return tryDecodeCanvasZXing(fullReader, workCanvas, true, false);
+      }
+    }
 
-      return runPass(tick % 4);
-    },
-    [streamResolution]
-  );
+    return null;
+  }, [facingMode]);
 
-  // Live continuous scanning loop
+  // Adaptive non-overlapping scan loop (gives UI guaranteed breathing room after every decode)
   useEffect(() => {
     if (!isOpen || isStarting || errorMsg) return;
 
-    const tickDecode = async () => {
-      if (isDecodingRef.current) return;
-      isDecodingRef.current = true;
-      try {
-        const hit = await decodeCurrentVideoFrame(false);
-        if (hit) {
-          processScannedCode(hit, false);
+    let stopped = false;
+    let timerId: number | null = null;
+
+    const runLoop = async () => {
+      if (stopped) return;
+      const start = performance.now();
+      if (!isDecodingRef.current) {
+        isDecodingRef.current = true;
+        try {
+          const hit = await decodeLightweightTick();
+          if (!stopped && hit) {
+            processScannedCode(hit, false, undefined, { enrichFromLiveVideo: true });
+          }
+        } finally {
+          isDecodingRef.current = false;
         }
-      } finally {
-        isDecodingRef.current = false;
       }
+      if (stopped) return;
+      const elapsed = performance.now() - start;
+      const nextDelay = Math.max(45, Math.min(180, Math.round(90 + elapsed * 0.5)));
+      timerId = window.setTimeout(() => {
+        void runLoop();
+      }, nextDelay);
     };
 
-    const intervalId = window.setInterval(() => {
-      void tickDecode();
-    }, 110);
+    timerId = window.setTimeout(() => {
+      void runLoop();
+    }, 80);
 
     return () => {
-      window.clearInterval(intervalId);
+      stopped = true;
+      if (timerId !== null) window.clearTimeout(timerId);
       isDecodingRef.current = false;
     };
-  }, [isOpen, isStarting, errorMsg, decodeCurrentVideoFrame, processScannedCode]);
+  }, [isOpen, isStarting, errorMsg, decodeLightweightTick, processScannedCode]);
 
+  // Thorough on-demand capture (yields to browser between passes so UI stays responsive)
   const handleManualFrameCapture = async () => {
-    if (isStarting || errorMsg) return;
+    const video = videoRef.current;
+    if (isStarting || errorMsg || !video || video.readyState < 2 || isCapturingManual) return;
+
+    setIsCapturingManual(true);
     isDecodingRef.current = true;
     try {
-      const hit = await decodeCurrentVideoFrame(true);
-      if (hit) {
-        processScannedCode(hit, true);
-      } else {
-        setLastScanned({
-          code: 'CAMERA',
-          outcome: 'error',
-          message:
-            'Barcode belum terbaca pada frame ini. Dekatkan label 15–25 cm, pastikan cukup cahaya, lalu coba lagi.',
-        });
+      const vw = video.videoWidth;
+      const vh = video.videoHeight;
+      if (!vw || !vh) return;
+
+      const framePayload = captureVideoFrameBase64(video, 1024, 0.8);
+      const visionPromise =
+        onEnrichOrderRef.current && framePayload
+          ? analyzeShippingLabelImage(framePayload).catch(() => null)
+          : Promise.resolve(null);
+
+      let barcodeHit: string | null = null;
+      if (nativeDetectorRef.current) {
+        try {
+          const hits = await nativeDetectorRef.current.detect(video);
+          const hit = hits.find((b) => b.rawValue && b.rawValue.trim());
+          if (hit?.rawValue) {
+            barcodeHit = hit.rawValue.trim();
+          }
+        } catch {
+          // continue
+        }
       }
+
+      if (!barcodeHit) {
+        const fullReader = fullReaderRef.current ?? createZXingReader(SUPPORTED_ZXING_FORMATS, true);
+        fullReaderRef.current = fullReader;
+        const canvas = workCanvasRef.current ?? document.createElement('canvas');
+        workCanvasRef.current = canvas;
+
+        const guideX = Math.round(vw * 0.06);
+        const guideY = Math.round(vh * 0.2);
+        const guideW = Math.max(120, Math.round(vw * 0.88));
+        const guideH = Math.max(80, Math.round(vh * 0.6));
+        const targetW = Math.min(1100, Math.max(820, guideW));
+        const targetH = Math.round((guideH / guideW) * targetW);
+
+        const attempts: Array<() => string | null> = [
+          () => {
+            drawRegionWithQuietZone(video, guideX, guideY, guideW, guideH, canvas, targetW, targetH, {
+              highContrast: true,
+            });
+            return (
+              tryDecodeCanvasZXing(fullReader, canvas, false, false) ??
+              tryDecodeCanvasZXing(fullReader, canvas, true, false)
+            );
+          },
+          () => {
+            drawRegionWithQuietZone(video, guideX, guideY, guideW, guideH, canvas, targetW, targetH, {
+              highContrast: true,
+              rotateRad: Math.PI / 2,
+            });
+            return tryDecodeCanvasZXing(fullReader, canvas, true, false);
+          },
+          () => {
+            drawRegionWithQuietZone(video, guideX, guideY, guideW, guideH, canvas, targetW, targetH, {
+              highContrast: true,
+              mirrorX: true,
+            });
+            return tryDecodeCanvasZXing(fullReader, canvas, true, false);
+          },
+          () => {
+            drawRegionWithQuietZone(video, 0, 0, vw, vh, canvas, Math.min(1280, vw), Math.min(720, vh));
+            return (
+              tryDecodeCanvasZXing(fullReader, canvas, false, false) ??
+              tryDecodeCanvasZXing(fullReader, canvas, true, true)
+            );
+          },
+        ];
+
+        for (const attempt of attempts) {
+          const hit = attempt();
+          if (hit) {
+            barcodeHit = hit;
+            break;
+          }
+          await new Promise<void>((r) => window.setTimeout(r, 0));
+        }
+      }
+
+      const vision = await visionPromise;
+      const finalCode = barcodeHit || vision?.trackingNumber || '';
+      if (finalCode) {
+        const visionDefaults = buildVisionDefaults(vision, finalCode);
+        processScannedCode(finalCode, true, visionDefaults, {
+          labelEnriched: Boolean(visionDefaults?.recipientName || visionDefaults?.weightGrams),
+        });
+        return;
+      }
+
+      playErrorBeep(soundEnabled);
+      setLastScanned({
+        code: 'CAMERA',
+        outcome: 'error',
+        message:
+          'Barcode & teks label belum terbaca pada frame ini. Dekatkan label 15–25 cm, pastikan cukup cahaya, lalu coba lagi.',
+      });
     } finally {
       isDecodingRef.current = false;
+      setIsCapturingManual(false);
     }
   };
 
@@ -725,7 +930,12 @@ export function CameraScannerModal({
 
   const decodeImageFile = useCallback(
     async (file: File) => {
+      setIsCapturingManual(true);
       try {
+        const visionPromise = fileToCompressedBase64(file, 1280, 0.82)
+          .then((payload) => analyzeShippingLabelImage(payload))
+          .catch(() => null);
+
         const objectUrl = URL.createObjectURL(file);
         const img = new Image();
         await new Promise<void>((resolve, reject) => {
@@ -736,75 +946,85 @@ export function CameraScannerModal({
         URL.revokeObjectURL(objectUrl);
 
         const maxDim = Math.max(img.width, img.height);
-        const scale = maxDim > 1800 ? 1800 / maxDim : maxDim < 800 ? 1000 / Math.max(1, maxDim) : 1;
+        const scale = maxDim > 1400 ? 1400 / maxDim : maxDim < 800 ? 960 / Math.max(1, maxDim) : 1;
         const w = Math.max(1, Math.round(img.width * scale));
         const h = Math.max(1, Math.round(img.height * scale));
         const canvas = document.createElement('canvas');
 
-        drawRegionWithQuietZone(img, 0, 0, img.width, img.height, canvas, w, h, {
-          highContrast: false,
-        });
+        drawRegionWithQuietZone(img, 0, 0, img.width, img.height, canvas, w, h);
+
+        let decoded: string | null = null;
 
         if (nativeDetectorRef.current) {
           try {
             const hits = await nativeDetectorRef.current.detect(canvas);
             const hit = hits.find((b) => b.rawValue && b.rawValue.trim());
             if (hit?.rawValue) {
-              processScannedCode(hit.rawValue, true);
-              return;
+              decoded = hit.rawValue.trim();
             }
           } catch {
             // continue to ZXing
           }
         }
 
-        const reader = readerRef.current ?? createZXingReader();
-        let decoded =
-          tryDecodeCanvasZXing(reader, canvas, false, false) ??
-          tryDecodeCanvasZXing(reader, canvas, true, false) ??
-          tryDecodeCanvasZXing(reader, canvas, true, true);
-
         if (!decoded) {
-          drawRegionWithQuietZone(img, 0, 0, img.width, img.height, canvas, w, h, {
-            highContrast: true,
-          });
+          const reader = fullReaderRef.current ?? createZXingReader(SUPPORTED_ZXING_FORMATS, true);
           decoded =
+            tryDecodeCanvasZXing(reader, canvas, false, false) ??
             tryDecodeCanvasZXing(reader, canvas, true, false) ??
-            tryDecodeCanvasZXing(reader, canvas, false, false);
-        }
+            tryDecodeCanvasZXing(reader, canvas, true, true);
 
-        if (!decoded) {
-          for (const angle of [Math.PI / 2, -Math.PI / 2]) {
+          if (!decoded) {
             drawRegionWithQuietZone(img, 0, 0, img.width, img.height, canvas, w, h, {
               highContrast: true,
-              rotateRad: angle,
             });
             decoded =
               tryDecodeCanvasZXing(reader, canvas, true, false) ??
               tryDecodeCanvasZXing(reader, canvas, false, false);
-            if (decoded) break;
+          }
+
+          if (!decoded) {
+            for (const angle of [Math.PI / 2, -Math.PI / 2]) {
+              drawRegionWithQuietZone(img, 0, 0, img.width, img.height, canvas, w, h, {
+                highContrast: true,
+                rotateRad: angle,
+              });
+              decoded =
+                tryDecodeCanvasZXing(reader, canvas, true, false) ??
+                tryDecodeCanvasZXing(reader, canvas, false, false);
+              if (decoded) break;
+            }
           }
         }
 
-        if (decoded) {
-          processScannedCode(decoded, true);
+        const vision = await visionPromise;
+        const finalCode = decoded || vision?.trackingNumber || '';
+        if (finalCode) {
+          const visionDefaults = buildVisionDefaults(vision, finalCode);
+          processScannedCode(finalCode, true, visionDefaults, {
+            labelEnriched: Boolean(visionDefaults?.recipientName || visionDefaults?.weightGrams),
+          });
         } else {
+          playErrorBeep(soundEnabled);
           setLastScanned({
             code: file.name,
             outcome: 'error',
             message:
-              'Barcode tidak terbaca dari foto ini. Pastikan foto barcode jelas, terang, dan tidak terpotong.',
+              'Barcode maupun teks resi tidak terbaca dari foto ini. Pastikan foto label jelas, terang, dan tidak terpotong.',
           });
         }
       } catch {
+        playErrorBeep(soundEnabled);
         setLastScanned({
           code: file.name,
           outcome: 'error',
-          message: 'Gagal memproses foto barcode.',
+          message: 'Gagal memproses foto label barcode.',
         });
+      } finally {
+        setIsCapturingManual(false);
       }
     },
-    [processScannedCode]
+    [buildVisionDefaults, processScannedCode, soundEnabled]
   );
 
   const handleImageScan = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -847,28 +1067,33 @@ export function CameraScannerModal({
       aria-labelledby="camera-modal-title"
       onPaste={handlePasteInModal}
     >
-      <div className="w-full max-w-lg border border-slate-200 bg-white shadow-xl rounded-lg overflow-hidden">
-        <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
-          <div className="flex items-center gap-2.5">
+      <div className="w-full max-w-lg max-h-[92vh] flex flex-col border border-slate-200 bg-white shadow-xl rounded-lg overflow-hidden">
+        <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5 shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
             <Camera className="h-5 w-5 text-blue-700 shrink-0" />
-            <div>
-              <h2 id="camera-modal-title" className="text-base font-semibold text-slate-900">
+            <div className="min-w-0">
+              <h2 id="camera-modal-title" className="text-base font-semibold text-slate-900 truncate">
                 {title}
               </h2>
-              <p className="text-xs text-slate-500">{subtitle}</p>
+              <p className="text-xs text-slate-500 truncate">{subtitle}</p>
+              {lockNotice && (
+                <p className="text-[11px] font-medium text-blue-700 mt-0.5 truncate">
+                  {lockNotice}
+                </p>
+              )}
             </div>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="inline-flex h-9 w-9 items-center justify-center rounded-md text-slate-500 hover:bg-slate-100 hover:text-slate-900 transition-colors"
+            className="inline-flex h-9 w-9 items-center justify-center rounded-md text-slate-500 hover:bg-slate-100 hover:text-slate-900 transition-colors shrink-0"
             aria-label="Tutup kamera"
           >
             <X className="h-5 w-5" />
           </button>
         </div>
 
-        <div className="p-5 space-y-3.5">
+        <div className="p-5 space-y-3.5 overflow-y-auto">
           {/* Camera Selector & Actions Bar */}
           <div className="flex flex-wrap items-center justify-between gap-2">
             {cameras.length > 1 ? (
@@ -916,13 +1141,13 @@ export function CameraScannerModal({
               )}
               <button
                 type="button"
-                disabled={isStarting || Boolean(errorMsg)}
+                disabled={isStarting || Boolean(errorMsg) || isCapturingManual}
                 onClick={() => void handleManualFrameCapture()}
                 className="inline-flex items-center gap-1.5 h-8 px-2.5 text-xs font-medium text-emerald-800 bg-emerald-50 border border-emerald-300 rounded-md hover:bg-emerald-100 disabled:opacity-40 transition-colors"
                 title="Paksa pindai frame kamera saat ini secara menyeluruh"
               >
                 <ScanLine className="h-3.5 w-3.5" />
-                Tangkap Frame
+                {isCapturingManual ? 'Memindai...' : 'Tangkap Frame'}
               </button>
               <input
                 ref={imageInputRef}
@@ -985,9 +1210,17 @@ export function CameraScannerModal({
               </div>
             )}
             {errorMsg && (
-              <div className="absolute inset-0 flex flex-col items-center justify-center bg-slate-950/90 p-5 text-center text-sm text-rose-200 space-y-2">
+              <div className="absolute inset-0 flex flex-col items-center justify-center bg-slate-950/90 p-5 text-center text-sm text-rose-200 space-y-3">
                 <p className="font-medium text-white">Kamera Tidak Aktif</p>
                 <p className="text-xs text-slate-300 leading-relaxed max-w-sm">{errorMsg}</p>
+                <button
+                  type="button"
+                  onClick={() => setRetryToken((t) => t + 1)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-slate-900 bg-white rounded-md hover:bg-slate-100 transition-colors"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  Coba Buka Kamera Lagi
+                </button>
               </div>
             )}
           </div>
@@ -1024,38 +1257,53 @@ export function CameraScannerModal({
                     : 'border-rose-200 bg-rose-50 text-rose-900'
               }`}
             >
-              <div className="flex items-center gap-2 font-medium min-w-0">
+              <div className="flex items-start gap-2 font-medium min-w-0">
                 {lastScanned.outcome === 'success' ? (
-                  <CheckCircle2 className="h-4 w-4 text-emerald-700 shrink-0" />
+                  <CheckCircle2 className="h-4 w-4 text-emerald-700 shrink-0 mt-0.5" />
                 ) : (
-                  <AlertTriangle className="h-4 w-4 shrink-0" />
+                  <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
                 )}
-                <span className="truncate">{lastScanned.message}</span>
+                <span className="break-words">{lastScanned.message}</span>
               </div>
               {lastScanned.courier && (
-                <div className="grid grid-cols-3 gap-2 pt-1.5 border-t border-current/15 text-[11px]">
-                  <div>
-                    <span className="block opacity-70">Ekspedisi</span>
-                    <strong className="font-semibold">
-                      {lastScanned.courier} ({getCourierTheme(lastScanned.courier).codePrefix})
-                    </strong>
+                <div className="space-y-1.5 pt-1.5 border-t border-current/15 text-[11px]">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    <div>
+                      <span className="block opacity-70">Ekspedisi</span>
+                      <strong className="font-semibold">
+                        {lastScanned.courier} ({getCourierTheme(lastScanned.courier).codePrefix})
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="block opacity-70">Nama Pelanggan</span>
+                      <strong className="font-semibold truncate block">
+                        {lastScanned.recipientName || 'Pelanggan'}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="block opacity-70">Berat</span>
+                      <strong className="font-semibold font-mono">
+                        {formatWeightLabel(lastScanned.weightGrams)}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="block opacity-70">Pembayaran</span>
+                      <strong className="font-semibold">
+                        {lastScanned.paymentType === 'cod'
+                          ? lastScanned.codAmount && lastScanned.codAmount > 0
+                            ? `COD (Rp ${lastScanned.codAmount.toLocaleString('id-ID')})`
+                            : 'COD'
+                          : 'Non-COD'}
+                      </strong>
+                    </div>
                   </div>
-                  <div>
-                    <span className="block opacity-70">Nama Penerima</span>
-                    <strong className="font-semibold truncate block">
-                      {lastScanned.recipientName || 'Pelanggan'}
-                    </strong>
-                  </div>
-                  <div>
-                    <span className="block opacity-70">Pembayaran</span>
-                    <strong className="font-semibold">
-                      {lastScanned.paymentType === 'cod'
-                        ? lastScanned.codAmount && lastScanned.codAmount > 0
-                          ? `COD (Rp ${lastScanned.codAmount.toLocaleString('id-ID')})`
-                          : 'COD'
-                        : 'Non-COD'}
-                    </strong>
-                  </div>
+                  {(lastScanned.isEnrichingLabel || lastScanned.labelEnriched) && (
+                    <p className="text-[10px] opacity-80">
+                      {lastScanned.isEnrichingLabel
+                        ? 'Membaca nama pelanggan & berat dari label...'
+                        : 'Nama pelanggan & berat otomatis diterapkan dari label resi.'}
+                    </p>
+                  )}
                 </div>
               )}
             </div>

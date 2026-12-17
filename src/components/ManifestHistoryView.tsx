@@ -55,7 +55,11 @@ export function ManifestHistoryView({
   onClearAllManifests,
   onClearManifestCourierData,
 }: ManifestHistoryViewProps) {
-  const handedOverCount = orders.filter((o) => o.status === 'handed_over').length;
+  const ordersById = useMemo(() => new Map(orders.map((o) => [o.id, o])), [orders]);
+  const handedOverCount = useMemo(
+    () => orders.reduce((acc, o) => acc + (o.status === 'handed_over' ? 1 : 0), 0),
+    [orders]
+  );
   const [searchQuery, setSearchQuery] = useState('');
   const [editingManifest, setEditingManifest] = useState<HandoverManifest | null>(null);
   const [editService, setEditService] = useState('');
@@ -76,16 +80,20 @@ export function ManifestHistoryView({
       ) {
         return true;
       }
-      const mOrderSet = new Set(m.orderIds);
-      return orders.some(
-        (o) =>
-          mOrderSet.has(o.id) &&
+      for (const orderId of m.orderIds) {
+        const o = ordersById.get(orderId);
+        if (
+          o &&
           (o.trackingNumber.toLowerCase().includes(q) ||
             o.recipientName.toLowerCase().includes(q) ||
             o.orderRef.toLowerCase().includes(q))
-      );
+        ) {
+          return true;
+        }
+      }
+      return false;
     });
-  }, [manifests, orders, searchQuery]);
+  }, [manifests, ordersById, searchQuery]);
 
   const openEditModal = (m: HandoverManifest) => {
     setEditingManifest(m);
@@ -122,7 +130,7 @@ export function ManifestHistoryView({
               <button
                 type="button"
                 onClick={onClearManifestCourierData}
-                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 h-9 px-3 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap"
                 title="Hilangkan semua nama kurir, no HP, dan armada pada daftar manifest agar bisa diisi ulang"
               >
                 <Eraser className="h-3.5 w-3.5" />
@@ -131,7 +139,7 @@ export function ManifestHistoryView({
               <button
                 type="button"
                 onClick={onClearAllManifests}
-                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-rose-700 bg-rose-50 border border-rose-200 rounded-md hover:bg-rose-100 transition-colors whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 h-9 px-3 text-xs font-medium text-rose-700 bg-rose-50 border border-rose-200 rounded-md hover:bg-rose-100 transition-colors whitespace-nowrap"
                 title="Hapus semua manifest dan kembalikan paket untuk dibuat ulang"
               >
                 <Trash2 className="h-3.5 w-3.5" />
@@ -143,7 +151,7 @@ export function ManifestHistoryView({
             type="button"
             disabled={handedOverCount === 0}
             onClick={() => exportHandedOverOrdersToXlsx(orders)}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-emerald-800 bg-emerald-50 border border-emerald-300 rounded-md hover:bg-emerald-100 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 h-9 px-3.5 text-xs font-medium text-emerald-800 bg-emerald-50 border border-emerald-300 rounded-md hover:bg-emerald-100 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
           >
             <FileSpreadsheet className="h-3.5 w-3.5" />
             Simpan Semua Diserahkan ({handedOverCount}) .xlsx
@@ -151,7 +159,7 @@ export function ManifestHistoryView({
           <button
             type="button"
             onClick={onCreateManifest}
-            className="px-4 py-2 text-xs font-medium text-white bg-blue-700 rounded-md hover:bg-blue-800 transition-colors whitespace-nowrap"
+            className="h-9 px-4 text-xs font-medium text-white bg-blue-700 rounded-md hover:bg-blue-800 transition-colors whitespace-nowrap"
           >
             + Buat Manifest Baru
           </button>
@@ -212,15 +220,18 @@ export function ManifestHistoryView({
               ) : (
                 filteredManifests.map((m) => {
                   const total = m.orderIds.length;
-                  const relatedOrders = orders.filter((o) => m.orderIds.includes(o.id));
-                  const scanned =
-                    m.status === 'completed'
-                      ? total
-                      : relatedOrders.filter(
-                          (o) =>
-                            o.status === 'handed_over' ||
-                            m.scannedTrackingNumbers.includes(o.trackingNumber)
-                        ).length;
+                  let scanned = 0;
+                  if (m.status === 'completed') {
+                    scanned = total;
+                  } else {
+                    const scannedSet = new Set(m.scannedTrackingNumbers);
+                    for (const orderId of m.orderIds) {
+                      const o = ordersById.get(orderId);
+                      if (o && (o.status === 'handed_over' || scannedSet.has(o.trackingNumber))) {
+                        scanned += 1;
+                      }
+                    }
+                  }
                   return (
                     <tr key={m.id} className="hover:bg-slate-50 transition-colors">
                       <td className="border-r border-slate-200 px-3.5 py-2.5 font-mono font-medium text-slate-900 whitespace-nowrap">
@@ -345,7 +356,7 @@ export function ManifestHistoryView({
           role="dialog"
           aria-modal="true"
         >
-          <div className="w-full max-w-md bg-white border border-slate-200 rounded-lg shadow-xl overflow-hidden">
+          <div className="w-full max-w-md max-h-[92vh] overflow-y-auto bg-white border border-slate-200 rounded-lg shadow-xl">
             <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5">
               <div>
                 <h3 className="text-sm font-semibold text-slate-900">

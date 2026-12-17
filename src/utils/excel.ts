@@ -6,10 +6,12 @@ import {
   PackedOrder,
   detectCourierFromTracking,
   getOrderPaymentType,
+  parseWeightToGrams,
 } from '../types/packing';
 
 const STATUS_LABEL: Record<PackedOrder['status'], string> = {
-  packed: 'Sudah Packing',
+  unpacked: 'Belum di-packing',
+  packed: 'Sudah di-packing',
   queued_for_courier: 'Siap Scan Kurir',
   handed_over: 'Diserahkan ke Kurir',
 };
@@ -17,41 +19,42 @@ const STATUS_LABEL: Record<PackedOrder['status'], string> = {
 export function exportOrdersToXlsx(orders: PackedOrder[], filenamePrefix = 'PackSheet_Pesanan'): void {
   const rows = orders.map((o, idx) => ({
     No: idx + 1,
+    Tanggal: o.packedAt ? new Date(o.packedAt).toLocaleString('id-ID') : '',
     'No. Resi / Barcode': o.trackingNumber,
     'No. Pesanan': o.orderRef,
     Ekspedisi: o.courier,
-    Penerima: o.recipientName,
-    'Isi Paket': o.itemSummary,
+    'Keterangan Packing': STATUS_LABEL[o.status],
     Qty: o.qty,
     'Berat (gr)': o.weightGrams,
-    'Pembayaran': getOrderPaymentType(o) === 'cod' ? 'COD' : 'Non-COD',
+    Penerima: o.recipientName,
+    'Isi Paket': o.itemSummary,
+    Pembayaran: getOrderPaymentType(o) === 'cod' ? 'COD' : 'Non-COD',
     'COD (Rp)': o.codAmount,
-    Status: STATUS_LABEL[o.status],
-    'Waktu Packing': o.packedAt ? new Date(o.packedAt).toLocaleString('id-ID') : '',
-    'Admin Packing': o.packerName,
     'No. Manifest': o.manifestId ?? '',
     'Nama Kurir': o.courierName,
     'Waktu Serah Terima': o.handedOverAt ? new Date(o.handedOverAt).toLocaleString('id-ID') : '',
+    'Admin Packing': o.packerName,
     Catatan: o.notes,
   }));
 
   const worksheet = XLSX.utils.json_to_sheet(rows);
   worksheet['!cols'] = [
     { wch: 5 },
+    { wch: 20 },
     { wch: 22 },
     { wch: 16 },
-    { wch: 14 },
+    { wch: 15 },
     { wch: 20 },
-    { wch: 26 },
     { wch: 6 },
     { wch: 11 },
+    { wch: 20 },
+    { wch: 26 },
+    { wch: 11 },
     { wch: 13 },
-    { wch: 20 },
-    { wch: 20 },
-    { wch: 16 },
     { wch: 18 },
     { wch: 16 },
     { wch: 20 },
+    { wch: 16 },
     { wch: 24 },
   ];
 
@@ -176,9 +179,14 @@ function normalizeCourier(raw: unknown, trackingNumber: string): CourierCode {
   if (typeof raw === 'string' && raw.trim()) {
     const trimmed = raw.trim();
     const lower = trimmed.toLowerCase();
+    if (lower === 'lainnya' || lower === 'other' || lower === '-') {
+      return detectCourierFromTracking(trackingNumber);
+    }
     if (lower.includes('jne yes') || lower.includes('jneyes')) return 'JNE YES';
     if (lower.includes('jne')) return 'JNE';
-    if (lower.includes('j&t cargo') || lower.includes('jnt cargo')) return 'J&T Cargo';
+    if ((lower.includes('j&t') || lower.includes('jnt') || lower.includes('jt')) && lower.includes('cargo')) {
+      return 'J&T Cargo';
+    }
     if (lower.includes('j&t') || lower.includes('jnt')) return 'J&T Express';
     if ((lower.includes('shopee') || lower.includes('shoppe') || lower.includes('spx')) && lower.includes('std')) {
       return 'Shopee STD';
@@ -190,6 +198,7 @@ function normalizeCourier(raw: unknown, trackingNumber: string): CourierCode {
       return 'Shopee Hemat';
     }
     if (lower.includes('shopee') || lower.includes('shoppe') || lower.includes('spx')) return 'SPX Express';
+    if (lower.includes('lazada') || lower.includes('lex') || lower.includes('lxad')) return 'Lazada Express';
     if (lower.includes('gosend') || lower.includes('gojek')) return 'GoSend';
     if (lower.includes('grab')) return 'GrabInstan';
     if (lower.includes('sameday') || lower.includes('same day')) return 'SameDay';
@@ -198,8 +207,12 @@ function normalizeCourier(raw: unknown, trackingNumber: string): CourierCode {
     if (lower.includes('anter')) return 'Anteraja';
     if (lower.includes('barak')) return 'Barakah';
     if (lower.includes('sentral') || lower.includes('sentaral')) return 'Sentral Cargo';
-    if (lower.includes('sicepat')) return 'SiCepat';
-    if (lower.includes('id express') || lower.includes('ide')) return 'ID Express';
+    if (lower.includes('sicepat') || lower.includes('si cepat')) return 'SiCepat';
+    if (lower.includes('id express') || lower === 'ide') return 'ID Express';
+    if (lower.includes('ninja')) return 'Ninja Xpress';
+    if (lower.includes('tiki')) return 'TIKI';
+    if (lower.includes('lion')) return 'Lion Parcel';
+    if (lower.includes('wahana')) return 'Wahana';
     if (lower.includes('pos')) return 'Pos Indonesia';
     const exactMatch = COURIER_OPTIONS.find((c) => c.toLowerCase() === lower);
     if (exactMatch) return exactMatch;
@@ -221,26 +234,32 @@ export async function parseImportedSpreadsheet(file: File): Promise<Partial<Pack
 
   for (const row of rawRows) {
     const entries = Object.entries(row);
-    const findCol = (candidates: string[]): string => {
+    const findColWithHeader = (candidates: string[]): { value: string; header: string } => {
       for (const [k, v] of entries) {
         const nk = normalizeHeader(k);
         if (candidates.some((cand) => nk.includes(cand))) {
-          return String(v ?? '').trim();
+          return { value: String(v ?? '').trim(), header: nk };
         }
       }
-      return '';
+      return { value: '', header: '' };
     };
 
+    const findCol = (candidates: string[]): string => findColWithHeader(candidates).value;
+
+    const dateRaw = findCol(['tanggal', 'waktu', 'date', 'created']);
     const trackingNumber = findCol(['resi', 'tracking', 'awb', 'barcode', 'waybill']);
     const orderRef = findCol(['pesanan', 'order', 'invoice', 'trx']);
     const recipientName = findCol(['penerima', 'pembeli', 'customer', 'nama', 'recipient']);
     const itemSummary = findCol(['isi', 'produk', 'barang', 'item', 'sku']);
     const courierRaw = findCol(['ekspedisi', 'kurir', 'jasa', 'courier', 'shipping']);
-    const weightRaw = findCol(['berat', 'weight']);
+    const statusRaw = findCol(['keterangan', 'status']);
+    const weightMatch = findColWithHeader(['berat', 'weight', 'bobot']);
+    const weightRaw = weightMatch.value;
+    const isKgWeightHeader = /\b(kg|kilogram|kilo)\b/i.test(weightMatch.header);
     const qtyRaw = findCol(['qty', 'jumlah', 'koli']);
     const codRaw = findCol(['cod', 'tagihan']);
     const paymentRaw = findCol(['pembayaran', 'metode', 'payment', 'bayar']);
-    const notes = findCol(['catatan', 'note', 'keterangan']);
+    const notes = findCol(['catatan', 'note', 'keteranganpaket']);
 
     if (!trackingNumber && !orderRef) continue;
 
@@ -260,14 +279,29 @@ export async function parseImportedSpreadsheet(file: File): Promise<Partial<Pack
           payCheck.includes('bayar di tempat') ||
           payCheck.trim() === 'ya'));
 
+    const statusLower = statusRaw.toLowerCase();
+    const isUnpacked =
+      statusLower.includes('belum') || statusLower.includes('unpacked');
+    let parsedPackedAt: string | undefined;
+    if (dateRaw) {
+      const d = new Date(dateRaw);
+      if (!Number.isNaN(d.getTime())) {
+        parsedPackedAt = d.toISOString();
+      }
+    }
+
     parsed.push({
       trackingNumber: cleanResi.toUpperCase(),
       orderRef: orderRef || '-',
       courier: normalizeCourier(courierRaw, cleanResi),
+      status: isUnpacked ? 'unpacked' : 'packed',
+      packedAt: parsedPackedAt,
       recipientName: recipientName || 'Pelanggan',
       itemSummary: itemSummary || 'Paket Reguler',
       qty: Math.max(1, Number.parseInt(qtyRaw, 10) || 1),
-      weightGrams: Math.max(0, Number.parseInt(weightRaw.replace(/\D/g, ''), 10) || 500),
+      weightGrams:
+        parseWeightToGrams(weightRaw, isKgWeightHeader) ??
+        (Math.max(0, Number.parseInt(weightRaw.replace(/\D/g, ''), 10) || 500)),
       codAmount,
       paymentType: isCodExplicit ? 'cod' : 'non_cod',
       notes,
@@ -293,7 +327,14 @@ export function parsePastedExcelRows(clipboardText: string): Partial<PackedOrder
 
     // Skip obvious header row if pasted from Excel
     const lowerFirst = first.toLowerCase();
-    if (lowerFirst === 'no. resi' || lowerFirst === 'resi' || lowerFirst === 'tracking') {
+    if (
+      lowerFirst === 'no' ||
+      lowerFirst === 'no.' ||
+      lowerFirst === 'tanggal' ||
+      lowerFirst === 'no. resi' ||
+      lowerFirst === 'resi' ||
+      lowerFirst === 'tracking'
+    ) {
       continue;
     }
 
@@ -301,7 +342,50 @@ export function parsePastedExcelRows(clipboardText: string): Partial<PackedOrder
     const isIndexFirst = /^\d{1,3}$/.test(first) && cols.length >= 2;
     const offset = isIndexFirst ? 1 : 0;
 
-    const trackingNumber = (cols[offset] ?? '').trim().toUpperCase();
+    // Detect whether col[offset] is a date (new layout) vs tracking number (legacy layout)
+    const firstVal = (cols[offset] ?? '').trim();
+    const looksLikeDate =
+      /^\d{1,2}[/-]\d{1,2}[/-]\d{2,4}/.test(firstVal) ||
+      /^\d{4}-\d{2}-\d{2}/.test(firstVal) ||
+      /^\d{1,2}\s+[A-Za-z]{3}/.test(firstVal);
+
+    if (looksLikeDate && cols[offset + 1]) {
+      const trackingNumber = (cols[offset + 1] ?? '').trim().toUpperCase();
+      if (!trackingNumber) continue;
+
+      const orderRef = (cols[offset + 2] ?? '').trim() || '-';
+      const courierRaw = (cols[offset + 3] ?? '').trim();
+      const statusRaw = (cols[offset + 4] ?? '').trim().toLowerCase();
+      const qty = Math.max(1, Number.parseInt((cols[offset + 5] ?? '').trim(), 10) || 1);
+      const weightColRaw = (cols[offset + 6] ?? '').trim();
+      const weightGrams =
+        parseWeightToGrams(weightColRaw) ??
+        Math.max(0, Number.parseInt((weightColRaw || '500').replace(/\D/g, ''), 10) || 500);
+      const recipientName = (cols[offset + 7] ?? '').trim() || 'Pelanggan';
+      const itemSummary = (cols[offset + 8] ?? '').trim() || 'Paket Reguler';
+      const codColRaw = (cols[offset + 9] ?? '').trim();
+      const codAmount = Math.max(0, Number.parseInt(codColRaw.replace(/\D/g, ''), 10) || 0);
+      const codColLower = codColRaw.toLowerCase();
+      const isCod =
+        codAmount > 0 || (!codColLower.includes('non') && codColLower.includes('cod'));
+
+      parsed.push({
+        trackingNumber,
+        orderRef,
+        courier: normalizeCourier(courierRaw, trackingNumber),
+        status: statusRaw.includes('belum') || statusRaw.includes('unpacked') ? 'unpacked' : 'packed',
+        recipientName,
+        itemSummary,
+        qty,
+        weightGrams,
+        codAmount,
+        paymentType: isCod ? 'cod' : 'non_cod',
+        notes: (cols[offset + 12] ?? '').trim(),
+      });
+      continue;
+    }
+
+    const trackingNumber = firstVal.toUpperCase();
     if (!trackingNumber) continue;
 
     const orderRef = (cols[offset + 1] ?? '').trim() || '-';
@@ -309,10 +393,10 @@ export function parsePastedExcelRows(clipboardText: string): Partial<PackedOrder
     const recipientName = (cols[offset + 3] ?? '').trim() || 'Pelanggan';
     const itemSummary = (cols[offset + 4] ?? '').trim() || 'Paket Reguler';
     const qty = Math.max(1, Number.parseInt((cols[offset + 5] ?? '').trim(), 10) || 1);
-    const weightGrams = Math.max(
-      0,
-      Number.parseInt(((cols[offset + 6] ?? '').trim() || '500').replace(/\D/g, ''), 10) || 500
-    );
+    const weightColRaw = (cols[offset + 6] ?? '').trim();
+    const weightGrams =
+      parseWeightToGrams(weightColRaw) ??
+      Math.max(0, Number.parseInt((weightColRaw || '500').replace(/\D/g, ''), 10) || 500);
     const codColRaw = (cols[offset + 7] ?? '').trim();
     const codAmount = Math.max(0, Number.parseInt(codColRaw.replace(/\D/g, ''), 10) || 0);
     const codColLower = codColRaw.toLowerCase();
@@ -340,33 +424,37 @@ export function parsePastedExcelRows(clipboardText: string): Partial<PackedOrder
 export async function copyOrdersAsTsv(orders: PackedOrder[]): Promise<void> {
   const header = [
     'No',
+    'Tanggal',
     'No. Resi',
     'No. Pesanan',
     'Ekspedisi',
-    'Penerima',
-    'Isi Paket',
+    'Keterangan Packing',
     'Qty',
     'Berat (gr)',
-    'Status',
+    'Penerima',
+    'Isi Paket',
+    'COD / Non-COD',
     'No. Manifest',
     'Kurir',
-    'Waktu Serah Terima',
+    'Catatan',
   ].join('\t');
 
   const lines = orders.map((o, idx) =>
     [
       idx + 1,
+      o.packedAt ? new Date(o.packedAt).toLocaleString('id-ID') : '',
       o.trackingNumber,
       o.orderRef,
       o.courier,
-      o.recipientName,
-      o.itemSummary,
+      STATUS_LABEL[o.status],
       o.qty,
       o.weightGrams,
-      STATUS_LABEL[o.status],
+      o.recipientName,
+      o.itemSummary,
+      getOrderPaymentType(o) === 'cod' ? (o.codAmount > 0 ? o.codAmount : 'COD') : 'Non-COD',
       o.manifestId ?? '',
       o.courierName,
-      o.handedOverAt ? new Date(o.handedOverAt).toLocaleString('id-ID') : '',
+      o.notes,
     ].join('\t')
   );
 
@@ -376,16 +464,16 @@ export async function copyOrdersAsTsv(orders: PackedOrder[]): Promise<void> {
 export function exportOrdersToCsv(orders: PackedOrder[], filenamePrefix = 'PackSheet_Pesanan'): void {
   const headers = [
     'No',
+    'Tanggal',
     'No. Resi / Barcode',
     'No. Pesanan',
     'Ekspedisi',
-    'Penerima',
-    'Isi Paket',
+    'Keterangan Packing',
     'Qty',
     'Berat (gr)',
+    'Penerima',
+    'Isi Paket',
     'COD (Rp)',
-    'Status',
-    'Waktu Packing',
     'Admin Packing',
     'No. Manifest',
     'Nama Kurir',
@@ -406,16 +494,16 @@ export function exportOrdersToCsv(orders: PackedOrder[], filenamePrefix = 'PackS
     ...orders.map((o, idx) =>
       [
         idx + 1,
+        o.packedAt ? new Date(o.packedAt).toLocaleString('id-ID') : '',
         o.trackingNumber,
         o.orderRef,
         o.courier,
-        o.recipientName,
-        o.itemSummary,
+        STATUS_LABEL[o.status],
         o.qty,
         o.weightGrams,
+        o.recipientName,
+        o.itemSummary,
         o.codAmount,
-        STATUS_LABEL[o.status],
-        o.packedAt ? new Date(o.packedAt).toLocaleString('id-ID') : '',
         o.packerName,
         o.manifestId ?? '',
         o.courierName,
@@ -440,42 +528,49 @@ export function exportOrdersToCsv(orders: PackedOrder[], filenamePrefix = 'PackS
 }
 
 export function downloadImportTemplateXlsx(): void {
+  const todayLabel = new Date().toISOString().slice(0, 10);
   const sampleRows = [
     {
+      Tanggal: todayLabel,
       'No. Resi': 'SPXID0492817299',
       'No. Pesanan': '2612089111A',
       Ekspedisi: 'SPX Express',
-      Penerima: 'Siti Rahmawati',
-      'Isi Paket': 'Blouse Katun Putih (L)',
+      'Keterangan Packing': 'Sudah di-packing',
       Qty: 1,
       'Berat (gr)': 350,
+      Penerima: 'Siti Rahmawati',
+      'Isi Paket': 'Blouse Katun Putih (L)',
       'COD (Rp)': 0,
-      Catatan: 'Contoh baris 1',
+      Catatan: 'Contoh baris sudah packing',
     },
     {
+      Tanggal: todayLabel,
       'No. Resi': 'JP8821049399',
       'No. Pesanan': '2612089112B',
       Ekspedisi: 'J&T Express',
-      Penerima: 'Budi Hartono',
-      'Isi Paket': 'Jaket Denim Navy (XL)',
+      'Keterangan Packing': 'Belum di-packing',
       Qty: 1,
       'Berat (gr)': 850,
+      Penerima: 'Budi Hartono',
+      'Isi Paket': 'Jaket Denim Navy (XL)',
       'COD (Rp)': 245000,
-      Catatan: 'Paket COD',
+      Catatan: 'Paket COD siap packing',
     },
   ];
 
   const worksheet = XLSX.utils.json_to_sheet(sampleRows);
   worksheet['!cols'] = [
+    { wch: 14 },
     { wch: 22 },
     { wch: 16 },
-    { wch: 14 },
+    { wch: 15 },
     { wch: 20 },
-    { wch: 26 },
     { wch: 6 },
     { wch: 11 },
+    { wch: 20 },
+    { wch: 26 },
     { wch: 13 },
-    { wch: 22 },
+    { wch: 24 },
   ];
 
   const workbook = XLSX.utils.book_new();

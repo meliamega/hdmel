@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { GoogleGenAI } from '@google/genai';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 
@@ -287,9 +288,189 @@ function requireOwner(req: AuthenticatedRequest, res: Response, next: NextFuncti
   next();
 }
 
+function getGeminiClient(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) return null;
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+}
+
+const labelScanBuckets = new Map<string, { count: number; resetAt: number }>();
+
+function checkLabelScanRateLimit(clientKey: string): boolean {
+  const now = Date.now();
+  const bucket = labelScanBuckets.get(clientKey);
+  if (!bucket || now >= bucket.resetAt) {
+    labelScanBuckets.set(clientKey, { count: 1, resetAt: now + 60_000 });
+    return true;
+  }
+  if (bucket.count >= 45) {
+    return false;
+  }
+  bucket.count += 1;
+  return true;
+}
+
 async function startServer(): Promise<void> {
   const app = express();
   app.set('trust proxy', 1);
+
+  app.post(
+    '/api/scan-label',
+    express.json({ limit: '6mb' }),
+    async (req: Request, res: Response) => {
+      const clientKey = getClientKey(req);
+      if (!checkLabelScanRateLimit(clientKey)) {
+        res.status(429).json({
+          error: 'Terlalu banyak permintaan pembacaan label. Tunggu sebentar lalu coba lagi.',
+        });
+        return;
+      }
+
+      const ai = getGeminiClient();
+      if (!ai) {
+        res.status(503).json({
+          error: 'Layanan pembacaan label otomatis (GEMINI_API_KEY) belum aktif pada server.',
+        });
+        return;
+      }
+
+      const { imageBase64, mimeType } = (req.body ?? {}) as {
+        imageBase64?: unknown;
+        mimeType?: unknown;
+      };
+
+      if (typeof imageBase64 !== 'string' || imageBase64.trim().length < 32) {
+        res.status(400).json({ error: 'Data gambar label resi tidak valid.' });
+        return;
+      }
+
+      const allowedMimes = new Set(['image/jpeg', 'image/png', 'image/webp']);
+      const cleanMime =
+        typeof mimeType === 'string' && allowedMimes.has(mimeType.toLowerCase())
+          ? mimeType.toLowerCase()
+          : 'image/jpeg';
+
+      const base64Data = imageBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '').trim();
+      if (!base64Data || base64Data.length > 7_500_000) {
+        res.status(400).json({ error: 'Ukuran gambar label terlalu besar.' });
+        return;
+      }
+
+      try {
+        const interaction = await ai.interactions.create({
+          model: 'gemini-4-hydrogen',
+          store: false,
+          generation_config: {
+            thinking_level: 'low',
+          },
+          system_instruction:
+            'You are an Indonesian warehouse shipping label OCR extractor. Read the shipping label image (Shopee/SPX, J&T Express, J&T Cargo, Lazada, JNE, SiCepat, Anteraja, ID Express, Ninja, Lion Parcel, Pos Indonesia, TIKI, Wahana) and extract exact fields:\n' +
+            '- trackingNumber: exact waybill/AWB/resi code uppercase without spaces (empty string if unreadable).\n' +
+            '- courier: courier/expedition name printed on the label (e.g. "SPX Express", "J&T Express", "J&T Cargo", "JNE", "SiCepat", "Anteraja", "Lazada Express", etc., empty string if unknown).\n' +
+            '- recipientName: the CUSTOMER/RECIPIENT name (Penerima / Kepada / To), NEVER the sender/store (Pengirim/Seller). Clean masked asterisks only if readable, otherwise preserve exact recipient name (empty string if not visible).\n' +
+            '- weightGrams: integer package weight converted strictly to GRAMS (e.g. "1.2 kg" -> 1200, "1,5 kg" -> 1500, "0.5 kg" -> 500, "750 gr" -> 750, "2 kg" -> 2000). Return 0 ONLY if no weight is visible anywhere on the label.\n' +
+            '- paymentType: "cod" if COD/DFOD/Bayar di Tempat is printed or COD nominal > 0, "non_cod" if explicitly Non-COD/Cashless/Prepaid/COD Rp0, otherwise "unknown".\n' +
+            '- codAmount: integer IDR amount to collect if COD (0 if Non-COD or not printed).\n' +
+            '- itemSummary: concise product/SKU summary if printed on label (empty string if not visible).',
+          input: [
+            {
+              type: 'image',
+              mime_type: cleanMime,
+              data: base64Data,
+            },
+            {
+              type: 'text',
+              text: 'Ekstrak nomor resi, ekspedisi, nama pelanggan/penerima, berat paket dalam gram, status COD/Non-COD, dan ringkasan isi paket dari foto label pengiriman ini.',
+            },
+          ],
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                trackingNumber: { type: 'string' },
+                courier: { type: 'string' },
+                recipientName: { type: 'string' },
+                weightGrams: { type: 'integer' },
+                paymentType: { type: 'string', enum: ['cod', 'non_cod', 'unknown'] },
+                codAmount: { type: 'integer' },
+                itemSummary: { type: 'string' },
+              },
+              required: [
+                'trackingNumber',
+                'courier',
+                'recipientName',
+                'weightGrams',
+                'paymentType',
+                'codAmount',
+                'itemSummary',
+              ],
+            },
+          },
+        });
+
+        const rawJson = interaction.output_text?.trim();
+        if (!rawJson) {
+          res.status(502).json({ error: 'Model tidak mengembalikan hasil pembacaan label.' });
+          return;
+        }
+
+        const parsed = JSON.parse(rawJson) as {
+          trackingNumber?: string;
+          courier?: string;
+          recipientName?: string;
+          weightGrams?: number;
+          paymentType?: string;
+          codAmount?: number;
+          itemSummary?: string;
+        };
+
+        const cleanTracking = String(parsed.trackingNumber ?? '')
+          .trim()
+          .toUpperCase()
+          .replace(/[^A-Z0-9-]/g, '');
+        const cleanRecipient = String(parsed.recipientName ?? '').trim();
+        const weightGrams =
+          typeof parsed.weightGrams === 'number' &&
+          Number.isFinite(parsed.weightGrams) &&
+          parsed.weightGrams > 0
+            ? Math.min(500_000, Math.round(parsed.weightGrams))
+            : 0;
+        const codAmount =
+          typeof parsed.codAmount === 'number' &&
+          Number.isFinite(parsed.codAmount) &&
+          parsed.codAmount > 0
+            ? Math.round(parsed.codAmount)
+            : 0;
+        const paymentType =
+          parsed.paymentType === 'cod' || codAmount > 0
+            ? 'cod'
+            : parsed.paymentType === 'non_cod'
+              ? 'non_cod'
+              : 'unknown';
+
+        res.json({
+          trackingNumber: cleanTracking,
+          courier: String(parsed.courier ?? '').trim(),
+          recipientName: cleanRecipient,
+          weightGrams,
+          paymentType,
+          codAmount,
+          itemSummary: String(parsed.itemSummary ?? '').trim(),
+        });
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : 'Gagal membaca label resi melalui server.';
+        console.error('scan-label error:', message);
+        res.status(502).json({ error: `Gagal membaca detail label resi: ${message}` });
+      }
+    }
+  );
+
   app.use(express.json({ limit: '64kb' }));
 
   app.get('/api/auth/status', (_req: Request, res: Response) => {

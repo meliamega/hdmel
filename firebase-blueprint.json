@@ -1,0 +1,427 @@
+{
+  "entities": {
+    "UserWorkspace": {
+      "title": "UserWorkspace",
+      "description": "Private owner profile and workspace metadata for authenticated PackSheet users.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the workspace owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified Google account email address (PII, owner-only).",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Display name of the workspace owner.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "photoUrl": {
+          "type": "string",
+          "description": "Optional profile photo URL.",
+          "maxLength": 512
+        },
+        "lastLoginAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO timestamp of the most recent sign-in.",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp."
+        }
+      },
+      "required": ["uid", "email", "displayName", "createdAt", "updatedAt"]
+    },
+    "PackedOrder": {
+      "title": "PackedOrder",
+      "description": "Individual scanned or imported parcel order tracked from packing through courier handover.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique order document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Workspace owner Firebase UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "trackingNumber": {
+          "type": "string",
+          "description": "Parcel airway bill / tracking number.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "orderRef": {
+          "type": "string",
+          "description": "Internal marketplace or store order reference.",
+          "maxLength": 64
+        },
+        "courier": {
+          "type": "string",
+          "description": "Shipping courier service name.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "recipientName": {
+          "type": "string",
+          "description": "Recipient name on parcel label.",
+          "maxLength": 120
+        },
+        "itemSummary": {
+          "type": "string",
+          "description": "Short summary of packed items.",
+          "maxLength": 300
+        },
+        "qty": {
+          "type": "number",
+          "description": "Quantity of packages/items."
+        },
+        "weightGrams": {
+          "type": "number",
+          "description": "Parcel weight in grams."
+        },
+        "codAmount": {
+          "type": "number",
+          "description": "Cash-on-delivery amount in IDR."
+        },
+        "paymentType": {
+          "type": "string",
+          "description": "Order payment method.",
+          "enum": ["cod", "non_cod"]
+        },
+        "status": {
+          "type": "string",
+          "description": "Fulfillment lifecycle status.",
+          "enum": ["unpacked", "packed", "queued_for_courier", "handed_over"]
+        },
+        "packedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO timestamp when parcel was packed.",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "packerName": {
+          "type": "string",
+          "description": "Name of packing staff.",
+          "maxLength": 100
+        },
+        "manifestId": {
+          "type": "string",
+          "description": "Assigned handover manifest document ID or null.",
+          "maxLength": 128
+        },
+        "courierName": {
+          "type": "string",
+          "description": "Pickup courier person name.",
+          "maxLength": 120
+        },
+        "handedOverAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO timestamp when handed over to courier.",
+          "maxLength": 64
+        },
+        "notes": {
+          "type": "string",
+          "description": "Optional packing notes.",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "trackingNumber",
+        "orderRef",
+        "courier",
+        "recipientName",
+        "itemSummary",
+        "qty",
+        "weightGrams",
+        "codAmount",
+        "paymentType",
+        "status",
+        "packedAt",
+        "packerName",
+        "manifestId",
+        "courierName",
+        "handedOverAt",
+        "notes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "HandoverManifest": {
+      "title": "HandoverManifest",
+      "description": "Courier handover manifest containing verified tracking numbers and digital signatures.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Manifest code/ID (e.g., MNF-20261215-01).",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Workspace owner Firebase UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAtIso": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Business creation ISO timestamp.",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "courierService": {
+          "type": "string",
+          "description": "Target courier service for this manifest.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "courierPersonName": {
+          "type": "string",
+          "description": "Name of courier collecting parcels.",
+          "maxLength": 120
+        },
+        "courierPhone": {
+          "type": "string",
+          "description": "Phone number of pickup courier.",
+          "maxLength": 40
+        },
+        "vehiclePlate": {
+          "type": "string",
+          "description": "Vehicle license plate number.",
+          "maxLength": 32
+        },
+        "packerName": {
+          "type": "string",
+          "description": "Warehouse packer name.",
+          "maxLength": 100
+        },
+        "orderIds": {
+          "type": "array",
+          "description": "Bounded list of order IDs assigned to this manifest (max 500)."
+        },
+        "scannedTrackingNumbers": {
+          "type": "array",
+          "description": "Bounded list of verified tracking numbers (max 500)."
+        },
+        "status": {
+          "type": "string",
+          "description": "Manifest lifecycle state.",
+          "enum": ["open", "completed"]
+        },
+        "completedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Completion ISO timestamp or null.",
+          "maxLength": 64
+        },
+        "signatureDataUrl": {
+          "type": "string",
+          "description": "Courier digital signature PNG data URL.",
+          "maxLength": 250000
+        },
+        "packerSignatureDataUrl": {
+          "type": "string",
+          "description": "Packer digital signature PNG data URL.",
+          "maxLength": 250000
+        },
+        "courierFacePhotoUrl": {
+          "type": "string",
+          "description": "Compressed courier face verification photo data URL.",
+          "maxLength": 250000
+        },
+        "courierFaceVerifiedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO timestamp of courier face capture.",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "createdAtIso",
+        "courierService",
+        "courierPersonName",
+        "courierPhone",
+        "vehiclePlate",
+        "packerName",
+        "orderIds",
+        "scannedTrackingNumbers",
+        "status",
+        "completedAt",
+        "signatureDataUrl",
+        "packerSignatureDataUrl",
+        "courierFacePhotoUrl",
+        "courierFaceVerifiedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WorkspaceSettings": {
+      "title": "WorkspaceSettings",
+      "description": "Warehouse station preferences and custom courier list.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Workspace owner Firebase UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "defaultPackerName": {
+          "type": "string",
+          "description": "Default packing staff name.",
+          "maxLength": 100
+        },
+        "warehouseName": {
+          "type": "string",
+          "description": "Warehouse or store display name.",
+          "maxLength": 120
+        },
+        "soundEnabled": {
+          "type": "boolean",
+          "description": "Enable scanner feedback sound."
+        },
+        "autoDetectCourier": {
+          "type": "boolean",
+          "description": "Automatically detect courier from tracking prefix."
+        },
+        "autoFocusScanner": {
+          "type": "boolean",
+          "description": "Keep barcode input focused for HID scanners."
+        },
+        "customCouriers": {
+          "type": "array",
+          "description": "Optional legacy custom couriers (max 100)."
+        },
+        "couriers": {
+          "type": "array",
+          "description": "Active courier names configured for the warehouse (max 100)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "defaultPackerName",
+        "warehouseName",
+        "soundEnabled",
+        "autoDetectCourier",
+        "autoFocusScanner",
+        "customCouriers",
+        "couriers",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Trusted administrator lookup registry.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Admin user Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified admin email.",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        }
+      },
+      "required": ["uid", "email", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": "#/entities/UserWorkspace",
+      "description": "Owner-isolated user profile metadata containing PII."
+    },
+    "/users/{userId}/orders/{orderId}": {
+      "schema": "#/entities/PackedOrder",
+      "description": "Parcel packing records belonging to the user workspace."
+    },
+    "/users/{userId}/manifests/{manifestId}": {
+      "schema": "#/entities/HandoverManifest",
+      "description": "Courier handover manifests belonging to the user workspace."
+    },
+    "/users/{userId}/settings/{settingId}": {
+      "schema": "#/entities/WorkspaceSettings",
+      "description": "Warehouse scanner preferences and courier registry."
+    },
+    "/admins/{adminId}": {
+      "schema": "#/entities/AdminUser",
+      "description": "Server/admin-managed lookup collection for elevated workspace admins."
+    }
+  }
+}

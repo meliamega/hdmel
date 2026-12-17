@@ -22,15 +22,18 @@ import {
   PaymentType,
   formatCurrencyId,
   formatTimeShort,
+  formatWeightLabel,
   getCourierTheme,
   getOrderPaymentType,
 } from '../types/packing';
 import { exportManifestToXlsx } from '../utils/excel';
+import { playErrorBeep } from '../utils/audio';
 
 interface CourierHandoverViewProps {
   manifests: HandoverManifest[];
   orders: PackedOrder[];
   activeManifestId: string | null;
+  soundEnabled?: boolean;
   onSelectManifest: (manifestId: string) => void;
   onCourierScan: (
     manifestId: string,
@@ -41,6 +44,7 @@ interface CourierHandoverViewProps {
     trackingNumber?: string;
     courier?: string;
     recipientName?: string;
+    weightGrams?: number;
     paymentType?: PaymentType;
     codAmount?: number;
   };
@@ -73,6 +77,7 @@ export function CourierHandoverView({
   manifests,
   orders,
   activeManifestId,
+  soundEnabled = true,
   onSelectManifest,
   onCourierScan,
   onVerifyAllInManifest,
@@ -94,6 +99,7 @@ export function CourierHandoverView({
     trackingNumber?: string;
     courier?: string;
     recipientName?: string;
+    weightGrams?: number;
     paymentType?: PaymentType;
     codAmount?: number;
   } | null>(null);
@@ -119,8 +125,14 @@ export function CourierHandoverView({
 
   const manifestOrders = useMemo(() => {
     if (!activeManifest) return [];
-    return orders.filter((o) => activeManifest.orderIds.includes(o.id));
+    const orderIdSet = new Set(activeManifest.orderIds);
+    return orders.filter((o) => orderIdSet.has(o.id));
   }, [activeManifest, orders]);
+
+  const scannedTrackingSet = useMemo(
+    () => new Set(activeManifest?.scannedTrackingNumbers ?? []),
+    [activeManifest?.scannedTrackingNumbers]
+  );
 
   const filteredManifestOrders = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -135,22 +147,48 @@ export function CourierHandoverView({
     );
   }, [manifestOrders, searchQuery]);
 
-  const verifiedCount = useMemo(() => {
-    if (!activeManifest) return 0;
-    return manifestOrders.filter(
-      (o) =>
-        activeManifest.status === 'completed' ||
-        o.status === 'handed_over' ||
-        activeManifest.scannedTrackingNumbers.includes(o.trackingNumber)
-    ).length;
-  }, [activeManifest, manifestOrders]);
+  const { verifiedCount, unverifiedTrackingCount, totalWeightKg, codCount, nonCodCount } =
+    useMemo(() => {
+      if (!activeManifest) {
+        return {
+          verifiedCount: 0,
+          unverifiedTrackingCount: 0,
+          totalWeightKg: '0.00',
+          codCount: 0,
+          nonCodCount: 0,
+        };
+      }
+      let verified = 0;
+      let unverifiedTracking = 0;
+      let grams = 0;
+      let cod = 0;
+      let nonCod = 0;
+      const isCompleted = activeManifest.status === 'completed';
 
-  const unverifiedTrackingCount = useMemo(() => {
-    if (!activeManifest) return 0;
-    return manifestOrders.filter(
-      (o) => !activeManifest.scannedTrackingNumbers.includes(o.trackingNumber)
-    ).length;
-  }, [activeManifest, manifestOrders]);
+      for (const o of manifestOrders) {
+        const isScanned = scannedTrackingSet.has(o.trackingNumber);
+        if (isCompleted || o.status === 'handed_over' || isScanned) {
+          verified += 1;
+        }
+        if (!isScanned) {
+          unverifiedTracking += 1;
+        }
+        grams += o.weightGrams || 0;
+        if (getOrderPaymentType(o) === 'cod') {
+          cod += 1;
+        } else {
+          nonCod += 1;
+        }
+      }
+
+      return {
+        verifiedCount: verified,
+        unverifiedTrackingCount: unverifiedTracking,
+        totalWeightKg: (grams / 1000).toFixed(2),
+        codCount: cod,
+        nonCodCount: nonCod,
+      };
+    }, [activeManifest, manifestOrders, scannedTrackingSet]);
 
   const hasHandedOverTrigger = useMemo(() => {
     if (!activeManifest) return false;
@@ -161,11 +199,6 @@ export function CourierHandoverView({
       manifestOrders.some((o) => o.status === 'handed_over')
     );
   }, [activeManifest, manifestOrders]);
-
-  const totalWeightKg = useMemo(() => {
-    const grams = manifestOrders.reduce((acc, o) => acc + (o.weightGrams || 0), 0);
-    return (grams / 1000).toFixed(2);
-  }, [manifestOrders]);
 
   useEffect(() => {
     if (
@@ -192,6 +225,13 @@ export function CourierHandoverView({
     scanInputRef.current?.focus();
   }, [activeManifest?.id]);
 
+  const flashTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    return () => {
+      if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+    };
+  }, []);
+
   const triggerCourierScanRef = useRef<(code: string) => void>(() => {});
   useEffect(() => {
     let buffer = '';
@@ -212,14 +252,16 @@ export function CourierHandoverView({
       }
 
       const now = Date.now();
-      if (now - lastKeyTime > 350) {
+      const gap = now - lastKeyTime;
+      if (gap > 350) {
         buffer = '';
       }
       lastKeyTime = now;
 
       if (e.key === 'Enter' || e.key === 'Tab') {
-        if (buffer.trim().length >= 4) {
+        if (buffer.trim().length >= 4 && gap <= 350) {
           e.preventDefault();
+          e.stopPropagation();
           const code = buffer.trim();
           buffer = '';
           triggerCourierScanRef.current(code);
@@ -234,8 +276,8 @@ export function CourierHandoverView({
       }
     };
 
-    window.addEventListener('keydown', handleGlobalKeyDown);
-    return () => window.removeEventListener('keydown', handleGlobalKeyDown);
+    window.addEventListener('keydown', handleGlobalKeyDown, { capture: true });
+    return () => window.removeEventListener('keydown', handleGlobalKeyDown, { capture: true });
   }, []);
 
   // Restore saved signatures onto canvases when switching manifests
@@ -260,6 +302,7 @@ export function CourierHandoverView({
   const triggerCourierScan = (code: string) => {
     if (!activeManifest) return;
     if (activeManifest.status === 'completed') {
+      playErrorBeep(soundEnabled);
       setScanResult({
         outcome: 'error',
         message:
@@ -269,6 +312,7 @@ export function CourierHandoverView({
     }
     if (!code.trim()) {
       if (manifestOrders.length === 0) {
+        playErrorBeep(soundEnabled);
         setScanResult({
           outcome: 'error',
           message: 'Belum ada paket di dalam manifest ini.',
@@ -298,13 +342,15 @@ export function CourierHandoverView({
       trackingNumber: res.trackingNumber,
       courier: res.courier,
       recipientName: res.recipientName,
+      weightGrams: res.weightGrams,
       paymentType: res.paymentType,
       codAmount: res.codAmount,
     });
     setScanInput('');
     if (res.trackingNumber) {
+      if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
       setFlashTracking(res.trackingNumber);
-      window.setTimeout(() => setFlashTracking(null), 1600);
+      flashTimerRef.current = window.setTimeout(() => setFlashTracking(null), 1500);
     }
     scanInputRef.current?.focus();
   };
@@ -381,8 +427,8 @@ export function CourierHandoverView({
     <div className="space-y-4">
       {/* Top Manifest Selector & Transfer Bar */}
       <div className="border border-slate-200 bg-white rounded-lg p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-3">
-          <div>
+        <div className="flex flex-wrap items-center gap-3 w-full lg:w-auto">
+          <div className="w-full sm:w-auto">
             <label htmlFor="manifest-select" className="block text-xs font-medium text-slate-500 mb-1">
               Pilih Manifest Serah Terima Aktif
             </label>
@@ -390,7 +436,7 @@ export function CourierHandoverView({
               id="manifest-select"
               value={activeManifest?.id ?? ''}
               onChange={(e) => onSelectManifest(e.target.value)}
-              className="h-9 min-w-[280px] px-3 text-sm font-medium bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
+              className="h-9 w-full sm:min-w-[280px] px-3 text-sm font-medium bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
             >
               {manifests.length === 0 ? (
                 <option value="">Belum ada manifest</option>
@@ -653,7 +699,7 @@ export function CourierHandoverView({
                     <span>{scanResult.message}</span>
                   </div>
                   {scanResult.courier && (
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-current/15 text-[11px]">
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 pt-2 border-t border-current/15 text-[11px]">
                       <div>
                         <span className="block opacity-70">No. Resi</span>
                         <strong className="font-mono font-semibold">
@@ -667,9 +713,15 @@ export function CourierHandoverView({
                         </strong>
                       </div>
                       <div>
-                        <span className="block opacity-70">Nama Penerima</span>
+                        <span className="block opacity-70">Nama Pelanggan</span>
                         <strong className="font-semibold truncate block">
                           {scanResult.recipientName || '—'}
+                        </strong>
+                      </div>
+                      <div>
+                        <span className="block opacity-70">Berat</span>
+                        <strong className="font-semibold font-mono">
+                          {formatWeightLabel(scanResult.weightGrams)}
                         </strong>
                       </div>
                       <div>
@@ -771,23 +823,26 @@ export function CourierHandoverView({
 
             {/* Excel-style Checklist Table for Courier */}
             <div className="border border-slate-300 bg-white rounded-lg overflow-hidden">
-              <div className="sheet-scroll overflow-x-auto max-h-[450px]">
+              <div className="sheet-scroll overflow-x-auto max-h-[460px]">
                 <table className="w-full border-collapse text-left text-[13px]">
                   <thead className="sticky top-0 z-10 bg-slate-100 border-b border-slate-300 text-xs font-semibold text-slate-700">
                     <tr>
                       <th className="border-r border-slate-300 px-3 py-2 text-center w-10">No</th>
-                      <th className="border-r border-slate-300 px-3 py-2">No. Resi</th>
-                      <th className="border-r border-slate-300 px-3 py-2">Penerima &amp; Isi</th>
-                      <th className="border-r border-slate-300 px-3 py-2 text-right">Berat</th>
-                      <th className="border-r border-slate-300 px-3 py-2 text-right">COD / Non-COD</th>
-                      <th className="border-r border-slate-300 px-3 py-2">Verifikasi Kurir</th>
-                      <th className="px-3 py-2">Waktu Scan</th>
+                      <th className="border-r border-slate-300 px-3 py-2 whitespace-nowrap">Tanggal</th>
+                      <th className="border-r border-slate-300 px-3 py-2 whitespace-nowrap">No. Resi / Barcode</th>
+                      <th className="border-r border-slate-300 px-3 py-2 whitespace-nowrap">No. Pesanan</th>
+                      <th className="border-r border-slate-300 px-3 py-2 whitespace-nowrap">Keterangan Kurir</th>
+                      <th className="border-r border-slate-300 px-3 py-2 text-right whitespace-nowrap">Qty</th>
+                      <th className="border-r border-slate-300 px-3 py-2 text-right whitespace-nowrap">Berat</th>
+                      <th className="border-r border-slate-300 px-3 py-2 whitespace-nowrap">Penerima &amp; Isi</th>
+                      <th className="border-r border-slate-300 px-3 py-2 text-right whitespace-nowrap">COD / Non-COD</th>
+                      <th className="px-3 py-2 whitespace-nowrap">Waktu Scan</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200">
                     {filteredManifestOrders.length === 0 ? (
                       <tr>
-                        <td colSpan={7} className="px-4 py-8 text-center text-xs text-slate-500">
+                        <td colSpan={10} className="px-4 py-8 text-center text-xs text-slate-500">
                           {searchQuery
                             ? `Tidak ada paket yang cocok dengan "${searchQuery}".`
                             : 'Belum ada paket dalam manifest ini.'}
@@ -798,7 +853,7 @@ export function CourierHandoverView({
                         const isVerified =
                           activeManifest.status === 'completed' ||
                           order.status === 'handed_over' ||
-                          activeManifest.scannedTrackingNumbers.includes(order.trackingNumber);
+                          scannedTrackingSet.has(order.trackingNumber);
                         const isFlashing = flashTracking === order.trackingNumber;
                         return (
                           <tr
@@ -814,30 +869,14 @@ export function CourierHandoverView({
                             <td className="border-r border-slate-200 px-3 py-2 text-center font-mono text-xs text-slate-500 tabular-nums">
                               {idx + 1}
                             </td>
+                            <td className="border-r border-slate-200 px-3 py-2 font-mono text-xs text-slate-600 tabular-nums whitespace-nowrap">
+                              {formatTimeShort(order.packedAt)}
+                            </td>
                             <td className="border-r border-slate-200 px-3 py-2 font-mono font-medium text-slate-900 whitespace-nowrap">
                               {order.trackingNumber}
                             </td>
-                            <td className="border-r border-slate-200 px-3 py-2">
-                              <div className="font-medium text-slate-800">{order.recipientName}</div>
-                              <div className="text-xs text-slate-500 truncate max-w-[240px]">
-                                {order.itemSummary}
-                              </div>
-                            </td>
-                            <td className="border-r border-slate-200 px-3 py-2 font-mono text-xs text-right tabular-nums text-slate-700 whitespace-nowrap">
-                              {order.weightGrams} gr
-                            </td>
-                            <td
-                              className={`border-r border-slate-200 px-3 py-2 text-xs text-right tabular-nums whitespace-nowrap ${
-                                getOrderPaymentType(order) === 'cod'
-                                  ? 'bg-amber-50/70 font-mono font-semibold text-amber-800'
-                                  : 'text-slate-500'
-                              }`}
-                            >
-                              {getOrderPaymentType(order) === 'cod'
-                                ? order.codAmount > 0
-                                  ? `COD · ${formatCurrencyId(order.codAmount)}`
-                                  : 'COD'
-                                : 'Non-COD'}
+                            <td className="border-r border-slate-200 px-3 py-2 font-mono text-xs text-slate-600 whitespace-nowrap">
+                              {order.orderRef}
                             </td>
                             <td
                               className={`border-r border-slate-200 px-3 py-2 text-xs font-medium whitespace-nowrap ${
@@ -870,6 +909,33 @@ export function CourierHandoverView({
                                 </div>
                               )}
                             </td>
+                            <td className="border-r border-slate-200 px-3 py-2 font-mono text-xs text-right tabular-nums text-slate-800 whitespace-nowrap">
+                              {order.qty}
+                            </td>
+                            <td className="border-r border-slate-200 px-3 py-2 font-mono text-xs text-right tabular-nums text-slate-700 whitespace-nowrap">
+                              {formatWeightLabel(order.weightGrams)}
+                            </td>
+                            <td className="border-r border-slate-200 px-3 py-2">
+                              <div className="font-medium text-slate-800 truncate max-w-[180px]">
+                                {order.recipientName}
+                              </div>
+                              <div className="text-xs text-slate-500 truncate max-w-[180px]">
+                                {order.itemSummary}
+                              </div>
+                            </td>
+                            <td
+                              className={`border-r border-slate-200 px-3 py-2 text-xs text-right tabular-nums whitespace-nowrap ${
+                                getOrderPaymentType(order) === 'cod'
+                                  ? 'bg-amber-50/70 font-mono font-semibold text-amber-800'
+                                  : 'text-slate-500'
+                              }`}
+                            >
+                              {getOrderPaymentType(order) === 'cod'
+                                ? order.codAmount > 0
+                                  ? `COD · ${formatCurrencyId(order.codAmount)}`
+                                  : 'COD'
+                                : 'Non-COD'}
+                            </td>
                             <td className="px-3 py-2 font-mono text-xs text-slate-600 tabular-nums whitespace-nowrap">
                               {formatTimeShort(order.handedOverAt)}
                             </td>
@@ -884,7 +950,7 @@ export function CourierHandoverView({
           </div>
 
           {/* Right 4 cols: Courier Signature & Handover Confirmation */}
-          <div className="xl:col-span-4 border border-slate-200 bg-white rounded-lg p-4 space-y-4">
+          <div className="xl:col-span-4 xl:sticky xl:top-20 border border-slate-200 bg-white rounded-lg p-4 space-y-4">
             <div className="space-y-1 border-b border-slate-200 pb-3">
               <h3 className="text-sm font-semibold text-slate-900">Berita Acara Serah Terima</h3>
               <p className="text-xs text-slate-500">
@@ -902,13 +968,9 @@ export function CourierHandoverView({
               <div className="flex justify-between py-1 border-b border-slate-100">
                 <span className="text-slate-500">Pembayaran</span>
                 <span className="font-mono text-slate-800 tabular-nums">
-                  <span className="font-semibold text-amber-700">
-                    COD: {manifestOrders.filter((o) => getOrderPaymentType(o) === 'cod').length}
-                  </span>
+                  <span className="font-semibold text-amber-700">COD: {codCount}</span>
                   {' · '}
-                  <span className="text-slate-600">
-                    Non-COD: {manifestOrders.filter((o) => getOrderPaymentType(o) === 'non_cod').length}
-                  </span>
+                  <span className="text-slate-600">Non-COD: {nonCodCount}</span>
                 </span>
               </div>
 

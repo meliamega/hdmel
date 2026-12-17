@@ -1,0 +1,389 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Default-Deny Catch-All Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Global Hardened Primitives
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        request.auth.token.email == 'megaamelia2110@gmail.com'
+      );
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isValidOptionalString(val, maxLen) {
+      return val == null || (val is string && val.size() <= maxLen);
+    }
+
+    function isValidStringList(arr, maxLen) {
+      return arr is list &&
+        arr.size() <= maxLen &&
+        (arr.size() == 0 || (arr[0] is string && arr[0].size() <= 128));
+    }
+
+    function userWorkspaceExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    // 3. Entity Validation Helpers (Called on BOTH create and update; no resource/diff calls)
+    function isValidUserWorkspace(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'displayName', 'photoUrl', 'lastLoginAt', 'createdAt', 'updatedAt']) &&
+        data.uid is string && data.uid == userId && isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+        (!('photoUrl' in data) || isValidOptionalString(data.photoUrl, 512)) &&
+        (!('lastLoginAt' in data) || isValidOptionalString(data.lastLoginAt, 64)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPackedOrder(data, userId, orderId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'trackingNumber', 'orderRef', 'courier', 'recipientName',
+          'itemSummary', 'qty', 'weightGrams', 'codAmount', 'paymentType', 'status',
+          'packedAt', 'packerName', 'manifestId', 'courierName', 'handedOverAt',
+          'notes', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'trackingNumber', 'orderRef', 'courier', 'recipientName',
+          'itemSummary', 'qty', 'weightGrams', 'codAmount', 'paymentType', 'status',
+          'packedAt', 'packerName', 'manifestId', 'courierName', 'handedOverAt',
+          'notes', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == orderId && isValidId(data.id) &&
+        data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId) &&
+        data.trackingNumber is string && data.trackingNumber.size() >= 1 && data.trackingNumber.size() <= 128 &&
+        data.orderRef is string && data.orderRef.size() <= 64 &&
+        data.courier is string && data.courier.size() >= 1 && data.courier.size() <= 100 &&
+        data.recipientName is string && data.recipientName.size() <= 120 &&
+        data.itemSummary is string && data.itemSummary.size() <= 300 &&
+        (data.qty is int || data.qty is float) && data.qty >= 0 && data.qty <= 100000 &&
+        (data.weightGrams is int || data.weightGrams is float) && data.weightGrams >= 0 && data.weightGrams <= 10000000 &&
+        (data.codAmount is int || data.codAmount is float) && data.codAmount >= 0 && data.codAmount <= 1000000000 &&
+        data.paymentType in ['cod', 'non_cod'] &&
+        data.status in ['unpacked', 'packed', 'queued_for_courier', 'handed_over'] &&
+        data.packedAt is string && data.packedAt.size() >= 1 && data.packedAt.size() <= 64 &&
+        data.packerName is string && data.packerName.size() <= 100 &&
+        (data.manifestId == null || isValidId(data.manifestId)) &&
+        data.courierName is string && data.courierName.size() <= 120 &&
+        isValidOptionalString(data.handedOverAt, 64) &&
+        data.notes is string && data.notes.size() <= 500 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidHandoverManifest(data, userId, manifestId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'createdAtIso', 'courierService', 'courierPersonName',
+          'courierPhone', 'vehiclePlate', 'packerName', 'orderIds',
+          'scannedTrackingNumbers', 'status', 'completedAt', 'signatureDataUrl',
+          'packerSignatureDataUrl', 'courierFacePhotoUrl', 'courierFaceVerifiedAt',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'createdAtIso', 'courierService', 'courierPersonName',
+          'courierPhone', 'vehiclePlate', 'packerName', 'orderIds',
+          'scannedTrackingNumbers', 'status', 'completedAt', 'signatureDataUrl',
+          'packerSignatureDataUrl', 'courierFacePhotoUrl', 'courierFaceVerifiedAt',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == manifestId && isValidId(data.id) &&
+        data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId) &&
+        data.createdAtIso is string && data.createdAtIso.size() >= 1 && data.createdAtIso.size() <= 64 &&
+        data.courierService is string && data.courierService.size() >= 1 && data.courierService.size() <= 100 &&
+        data.courierPersonName is string && data.courierPersonName.size() <= 120 &&
+        data.courierPhone is string && data.courierPhone.size() <= 40 &&
+        data.vehiclePlate is string && data.vehiclePlate.size() <= 32 &&
+        data.packerName is string && data.packerName.size() <= 100 &&
+        isValidStringList(data.orderIds, 500) &&
+        isValidStringList(data.scannedTrackingNumbers, 500) &&
+        data.status in ['open', 'completed'] &&
+        isValidOptionalString(data.completedAt, 64) &&
+        isValidOptionalString(data.signatureDataUrl, 250000) &&
+        isValidOptionalString(data.packerSignatureDataUrl, 250000) &&
+        isValidOptionalString(data.courierFacePhotoUrl, 250000) &&
+        isValidOptionalString(data.courierFaceVerifiedAt, 64) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceSettings(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'defaultPackerName', 'warehouseName', 'soundEnabled',
+          'autoDetectCourier', 'autoFocusScanner', 'customCouriers',
+          'couriers', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'defaultPackerName', 'warehouseName', 'soundEnabled',
+          'autoDetectCourier', 'autoFocusScanner', 'customCouriers',
+          'couriers', 'createdAt', 'updatedAt'
+        ]) &&
+        data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId) &&
+        data.defaultPackerName is string && data.defaultPackerName.size() <= 100 &&
+        data.warehouseName is string && data.warehouseName.size() <= 120 &&
+        data.soundEnabled is bool &&
+        data.autoDetectCourier is bool &&
+        data.autoFocusScanner is bool &&
+        isValidStringList(data.customCouriers, 100) &&
+        isValidStringList(data.couriers, 100) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAdminUser(data, adminId) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'createdAt']) &&
+        data.uid is string && data.uid == adminId && isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+        data.createdAt is timestamp;
+    }
+
+    // 4. Action Helpers for Tiered Updates
+    function isOrderDetailsAction() {
+      return incoming().diff(existing()).affectedKeys().hasOnly([
+        'packedAt', 'trackingNumber', 'orderRef', 'courier', 'recipientName',
+        'itemSummary', 'qty', 'weightGrams', 'codAmount', 'paymentType',
+        'packerName', 'notes', 'updatedAt'
+      ]);
+    }
+
+    function isOrderPackingToggleAction() {
+      return existing().status in ['unpacked', 'packed'] &&
+        incoming().status in ['unpacked', 'packed'] &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'packedAt', 'recipientName', 'itemSummary',
+          'weightGrams', 'codAmount', 'paymentType', 'packerName', 'updatedAt'
+        ]);
+    }
+
+    function isOrderHandoverAction() {
+      return incoming().diff(existing()).affectedKeys().hasOnly([
+        'status', 'manifestId', 'courierName', 'handedOverAt',
+        'packerName', 'updatedAt'
+      ]);
+    }
+
+    function isManifestInfoAction() {
+      return existing().status == 'open' &&
+        incoming().status == 'open' &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'courierService', 'courierPersonName', 'courierPhone',
+          'vehiclePlate', 'packerName', 'updatedAt'
+        ]);
+    }
+
+    function isManifestVerificationAction() {
+      return existing().status == 'open' &&
+        incoming().status == 'open' &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'scannedTrackingNumbers', 'signatureDataUrl', 'packerSignatureDataUrl',
+          'courierFacePhotoUrl', 'courierFaceVerifiedAt', 'orderIds', 'updatedAt'
+        ]);
+    }
+
+    function isManifestCompleteAction() {
+      return existing().status == 'open' &&
+        incoming().status == 'completed' &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'completedAt', 'scannedTrackingNumbers', 'updatedAt'
+        ]);
+    }
+
+    function isSettingsPreferencesAction() {
+      return incoming().diff(existing()).affectedKeys().hasOnly([
+        'defaultPackerName', 'warehouseName', 'soundEnabled',
+        'autoDetectCourier', 'autoFocusScanner', 'updatedAt'
+      ]);
+    }
+
+    function isSettingsCouriersAction() {
+      return incoming().diff(existing()).affectedKeys().hasOnly([
+        'customCouriers', 'couriers', 'updatedAt'
+      ]);
+    }
+
+    // 5. Admins Collection
+    match /admins/{adminId} {
+      allow get: if isValidId(adminId) && (isAdmin() || (isVerifiedUser() && request.auth.uid == adminId));
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(adminId) && isValidAdminUser(incoming(), adminId) &&
+        incoming().createdAt == request.time;
+      allow update, delete: if isAdmin() && isValidId(adminId);
+    }
+
+    // 6. User Workspaces (PII-isolated to Owner / Admin)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isVerifiedUser() && resource.data.uid == request.auth.uid && isOwner(userId);
+
+      allow create: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUserWorkspace(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isValidUserWorkspace(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            isOwner(userId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName', 'email', 'photoUrl', 'lastLoginAt', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
+
+      // Subcollection: Orders
+      match /orders/{orderId} {
+        allow get: if isValidId(userId) && isValidId(orderId) &&
+          (isOwner(userId) || isAdmin()) &&
+          userWorkspaceExists(userId);
+        allow list: if isVerifiedUser() &&
+          isOwner(userId) &&
+          resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(orderId) &&
+          isOwner(userId) &&
+          isValidPackedOrder(incoming(), userId, orderId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          userWorkspaceExists(userId);
+
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(orderId) &&
+          isValidPackedOrder(incoming(), userId, orderId) &&
+          incoming().id == existing().id &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          userWorkspaceExists(userId) &&
+          (
+            isAdmin() ||
+            (isOwner(userId) && (isOrderDetailsAction() || isOrderPackingToggleAction() || isOrderHandoverAction()))
+          );
+
+        allow delete: if isValidId(userId) && isValidId(orderId) &&
+          (isOwner(userId) || isAdmin()) &&
+          userWorkspaceExists(userId);
+      }
+
+      // Subcollection: Handover Manifests
+      match /manifests/{manifestId} {
+        allow get: if isValidId(userId) && isValidId(manifestId) &&
+          (isOwner(userId) || isAdmin()) &&
+          userWorkspaceExists(userId);
+        allow list: if isVerifiedUser() &&
+          isOwner(userId) &&
+          resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(manifestId) &&
+          isOwner(userId) &&
+          isValidHandoverManifest(incoming(), userId, manifestId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          userWorkspaceExists(userId);
+
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(manifestId) &&
+          isValidHandoverManifest(incoming(), userId, manifestId) &&
+          incoming().id == existing().id &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAtIso == existing().createdAtIso &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          userWorkspaceExists(userId) &&
+          (
+            isAdmin() ||
+            (
+              isOwner(userId) &&
+              existing().status != 'completed' &&
+              (isManifestInfoAction() || isManifestVerificationAction() || isManifestCompleteAction())
+            )
+          );
+
+        allow delete: if isValidId(userId) && isValidId(manifestId) &&
+          (isOwner(userId) || isAdmin()) &&
+          userWorkspaceExists(userId);
+      }
+
+      // Subcollection: Workspace Settings
+      match /settings/{settingId} {
+        allow get: if isValidId(userId) && isValidId(settingId) &&
+          (isOwner(userId) || isAdmin()) &&
+          userWorkspaceExists(userId);
+        allow list: if isVerifiedUser() &&
+          isOwner(userId) &&
+          resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(settingId) &&
+          isOwner(userId) &&
+          isValidWorkspaceSettings(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          userWorkspaceExists(userId);
+
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(settingId) &&
+          isValidWorkspaceSettings(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          userWorkspaceExists(userId) &&
+          (
+            isAdmin() ||
+            (isOwner(userId) && (isSettingsPreferencesAction() || isSettingsCouriersAction()))
+          );
+
+        allow delete: if isValidId(userId) && isValidId(settingId) &&
+          (isOwner(userId) || isAdmin()) &&
+          userWorkspaceExists(userId);
+      }
+    }
+  }
+}

@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Lock, LogOut } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { User } from 'firebase/auth';
+import { LogOut } from 'lucide-react';
 import {
   AppSettings,
   COURIER_OPTIONS,
@@ -9,6 +10,7 @@ import {
   PaymentType,
   ScanLogEntry,
   detectCourierFromTracking,
+  formatWeightLabel,
   getCourierTheme,
   getOrderPaymentType,
   isCourierCompatible,
@@ -31,6 +33,23 @@ import {
   fetchAuthStatus,
   logoutSession,
 } from './utils/authApi';
+import {
+  signInWithGoogle,
+  signOutFirebase,
+  subscribeFirebaseAuth,
+} from './lib/firebase';
+import {
+  ensureUserWorkspace,
+  indexManifestsByJson,
+  indexOrdersByJson,
+  serializeSettingsJson,
+  subscribeUserManifests,
+  subscribeUserOrders,
+  subscribeUserSettings,
+  syncManifestsDelta,
+  syncOrdersDelta,
+  syncSettingsToFirestore,
+} from './utils/firestoreSync';
 import { playDuplicateBeep, playErrorBeep, playSuccessBeep } from './utils/audio';
 import { downloadFullBackupJson } from './utils/excel';
 import { ExcelPackingGrid } from './components/ExcelPackingGrid';
@@ -62,16 +81,21 @@ export default function App() {
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
 
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [firebaseAuthReady, setFirebaseAuthReady] = useState(false);
+  const [workspaceReadyUid, setWorkspaceReadyUid] = useState<string | null>(null);
+  const [isSyncingCloud, setIsSyncingCloud] = useState(false);
+  const [fatalFirestoreError, setFatalFirestoreError] = useState<Error | null>(null);
+
   const [activeTab, setActiveTab] = useState<ActiveTab>('packing');
   const [orders, setOrders] = useState<PackedOrder[]>(() => loadOrders());
   const [manifests, setManifests] = useState<HandoverManifest[]>(() => loadManifests());
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
   const [recentLogs, setRecentLogs] = useState<ScanLogEntry[]>([]);
 
-  const [activeManifestId, setActiveManifestId] = useState<string | null>(() => {
-    const initial = loadManifests();
-    return initial.find((m) => m.status === 'open')?.id ?? initial[0]?.id ?? null;
-  });
+  const [activeManifestId, setActiveManifestId] = useState<string | null>(
+    () => manifests.find((m) => m.status === 'open')?.id ?? manifests[0]?.id ?? null
+  );
 
   const [isCreateManifestOpen, setIsCreateManifestOpen] = useState(false);
   const [manifestInitialIds, setManifestInitialIds] = useState<string[]>([]);
@@ -79,6 +103,20 @@ export default function App() {
   const [cameraMode, setCameraMode] = useState<'packing' | 'courier-barcode' | 'courier-face' | null>(null);
   const [printableManifest, setPrintableManifest] = useState<HandoverManifest | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const [packingLockMode, setPackingLockMode] = useState<string>('auto');
+  const [autoLockedCourier, setAutoLockedCourier] = useState<string | null>(null);
+
+  useEffect(() => {
+    const unsubscribe = subscribeFirebaseAuth((user) => {
+      setFirebaseUser(user);
+      setFirebaseAuthReady(true);
+      if (!user) {
+        setWorkspaceReadyUid(null);
+      }
+    });
+    return unsubscribe;
+  }, []);
 
   const refreshAuthStatus = useCallback(async () => {
     setAuthLoadError(null);
@@ -86,7 +124,7 @@ export default function App() {
       const status = await fetchAuthStatus();
       setAuthStatus(status);
     } catch {
-      setAuthLoadError('Tidak dapat terhubung ke server autentikasi.');
+      setAuthLoadError('Tidak dapat terhubung ke server autentikasi lokal.');
     }
   }, []);
 
@@ -104,34 +142,339 @@ export default function App() {
     );
   }, []);
 
+  const ordersRef = useRef<PackedOrder[]>(orders);
+  ordersRef.current = orders;
+  const manifestsRef = useRef<HandoverManifest[]>(manifests);
+  manifestsRef.current = manifests;
+  const settingsRef = useRef<AppSettings>(settings);
+  settingsRef.current = settings;
+
+  const syncedOrdersMapRef = useRef<Map<string, string>>(new Map());
+  const syncedManifestsMapRef = useRef<Map<string, string>>(new Map());
+  const syncedSettingsJsonRef = useRef<string | null>(null);
+  const initialOrdersHydratedRef = useRef(false);
+  const initialManifestsHydratedRef = useRef(false);
+  const initialSettingsHydratedRef = useRef(false);
+
   const handleLogout = useCallback(async () => {
     const token = authToken;
+    const hasFirebase = Boolean(firebaseUser);
     setAuthToken(null);
     setCurrentUser(null);
+    setWorkspaceReadyUid(null);
     setCameraMode(null);
     setIsCreateManifestOpen(false);
     setPrintableManifest(null);
+    syncedOrdersMapRef.current = new Map();
+    syncedManifestsMapRef.current = new Map();
+    syncedSettingsJsonRef.current = null;
+    initialOrdersHydratedRef.current = false;
+    initialManifestsHydratedRef.current = false;
+    initialSettingsHydratedRef.current = false;
+
     if (token) {
       await logoutSession(token);
     }
+    if (hasFirebase) {
+      await signOutFirebase();
+    }
     void refreshAuthStatus();
-  }, [authToken, refreshAuthStatus]);
+  }, [authToken, firebaseUser, refreshAuthStatus]);
+
+  // Firestore Workspace Initialization & Live Subscriptions
+  const firebaseUid = firebaseUser?.uid ?? null;
+  useEffect(() => {
+    if (!firebaseAuthReady || !firebaseUser || !firebaseUid) {
+      return;
+    }
+
+    let cancelled = false;
+    let unsubOrders: (() => void) | null = null;
+    let unsubManifests: (() => void) | null = null;
+    let unsubSettings: (() => void) | null = null;
+
+    syncedOrdersMapRef.current = new Map();
+    syncedManifestsMapRef.current = new Map();
+    syncedSettingsJsonRef.current = null;
+    initialOrdersHydratedRef.current = false;
+    initialManifestsHydratedRef.current = false;
+    initialSettingsHydratedRef.current = false;
+
+    const handleSyncFailure = (err: unknown) => {
+      if (cancelled) return;
+      setFatalFirestoreError(err instanceof Error ? err : new Error(String(err)));
+    };
+
+    void (async () => {
+      try {
+        await ensureUserWorkspace(firebaseUser);
+        if (cancelled) return;
+        setWorkspaceReadyUid(firebaseUid);
+
+        unsubOrders = subscribeUserOrders(
+          firebaseUid,
+          (cloudOrders) => {
+            if (cancelled) return;
+            if (!initialOrdersHydratedRef.current) {
+              initialOrdersHydratedRef.current = true;
+              if (cloudOrders.length > 0) {
+                syncedOrdersMapRef.current = indexOrdersByJson(cloudOrders, firebaseUid);
+                ordersRef.current = cloudOrders;
+                setOrders(cloudOrders);
+                saveOrders(cloudOrders);
+              } else if (ordersRef.current.length > 0) {
+                void syncOrdersDelta(
+                  firebaseUid,
+                  ordersRef.current,
+                  syncedOrdersMapRef.current
+                ).catch(handleSyncFailure);
+              }
+            } else {
+              syncedOrdersMapRef.current = indexOrdersByJson(cloudOrders, firebaseUid);
+              ordersRef.current = cloudOrders;
+              setOrders(cloudOrders);
+              saveOrders(cloudOrders);
+            }
+          },
+          handleSyncFailure
+        );
+
+        unsubManifests = subscribeUserManifests(
+          firebaseUid,
+          (cloudManifests) => {
+            if (cancelled) return;
+            if (!initialManifestsHydratedRef.current) {
+              initialManifestsHydratedRef.current = true;
+              if (cloudManifests.length > 0) {
+                syncedManifestsMapRef.current = indexManifestsByJson(cloudManifests, firebaseUid);
+                manifestsRef.current = cloudManifests;
+                setManifests(cloudManifests);
+                saveManifests(cloudManifests);
+                setActiveManifestId((prev) => {
+                  if (prev && cloudManifests.some((m) => m.id === prev)) return prev;
+                  return (
+                    cloudManifests.find((m) => m.status === 'open')?.id ??
+                    cloudManifests[0]?.id ??
+                    null
+                  );
+                });
+              } else if (manifestsRef.current.length > 0) {
+                void syncManifestsDelta(
+                  firebaseUid,
+                  manifestsRef.current,
+                  syncedManifestsMapRef.current
+                ).catch(handleSyncFailure);
+              }
+            } else {
+              syncedManifestsMapRef.current = indexManifestsByJson(cloudManifests, firebaseUid);
+              manifestsRef.current = cloudManifests;
+              setManifests(cloudManifests);
+              saveManifests(cloudManifests);
+            }
+          },
+          handleSyncFailure
+        );
+
+        unsubSettings = subscribeUserSettings(
+          firebaseUid,
+          (cloudSettings) => {
+            if (cancelled) return;
+            if (!initialSettingsHydratedRef.current) {
+              initialSettingsHydratedRef.current = true;
+              if (cloudSettings) {
+                syncedSettingsJsonRef.current = serializeSettingsJson(cloudSettings, firebaseUid);
+                settingsRef.current = cloudSettings;
+                setSettings(cloudSettings);
+                saveSettings(cloudSettings);
+              } else {
+                void syncSettingsToFirestore(
+                  firebaseUid,
+                  settingsRef.current,
+                  syncedSettingsJsonRef
+                ).catch(handleSyncFailure);
+              }
+            } else if (cloudSettings) {
+              syncedSettingsJsonRef.current = serializeSettingsJson(cloudSettings, firebaseUid);
+              settingsRef.current = cloudSettings;
+              setSettings(cloudSettings);
+              saveSettings(cloudSettings);
+            }
+          },
+          handleSyncFailure
+        );
+      } catch (err) {
+        handleSyncFailure(err);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      unsubOrders?.();
+      unsubManifests?.();
+      unsubSettings?.();
+    };
+  }, [firebaseAuthReady, firebaseUser, firebaseUid]);
+
+  const ordersMountedRef = useRef(false);
+  const manifestsMountedRef = useRef(false);
+  const settingsMountedRef = useRef(false);
+  const ordersDirtyRef = useRef(false);
+  const manifestsDirtyRef = useRef(false);
 
   useEffect(() => {
-    saveOrders(orders);
-  }, [orders]);
+    if (!ordersMountedRef.current) {
+      ordersMountedRef.current = true;
+      return;
+    }
+    ordersDirtyRef.current = true;
+    const timer = window.setTimeout(() => {
+      ordersDirtyRef.current = false;
+      saveOrders(ordersRef.current);
+      if (
+        firebaseUid &&
+        workspaceReadyUid === firebaseUid &&
+        initialOrdersHydratedRef.current
+      ) {
+        void syncOrdersDelta(
+          firebaseUid,
+          ordersRef.current,
+          syncedOrdersMapRef.current
+        ).catch((err) => {
+          setFatalFirestoreError(err instanceof Error ? err : new Error(String(err)));
+        });
+      }
+    }, 450);
+    return () => window.clearTimeout(timer);
+  }, [orders, firebaseUid, workspaceReadyUid]);
 
   useEffect(() => {
-    saveManifests(manifests);
-  }, [manifests]);
+    if (!manifestsMountedRef.current) {
+      manifestsMountedRef.current = true;
+      return;
+    }
+    manifestsDirtyRef.current = true;
+    const timer = window.setTimeout(() => {
+      manifestsDirtyRef.current = false;
+      saveManifests(manifestsRef.current);
+      if (
+        firebaseUid &&
+        workspaceReadyUid === firebaseUid &&
+        initialManifestsHydratedRef.current
+      ) {
+        void syncManifestsDelta(
+          firebaseUid,
+          manifestsRef.current,
+          syncedManifestsMapRef.current
+        ).catch((err) => {
+          setFatalFirestoreError(err instanceof Error ? err : new Error(String(err)));
+        });
+      }
+    }, 500);
+    return () => window.clearTimeout(timer);
+  }, [manifests, firebaseUid, workspaceReadyUid]);
+
+  useEffect(() => {
+    const flushPendingSaves = () => {
+      if (ordersDirtyRef.current) {
+        ordersDirtyRef.current = false;
+        saveOrders(ordersRef.current);
+      }
+      if (manifestsDirtyRef.current) {
+        manifestsDirtyRef.current = false;
+        saveManifests(manifestsRef.current);
+      }
+    };
+    window.addEventListener('beforeunload', flushPendingSaves);
+    window.addEventListener('pagehide', flushPendingSaves);
+    return () => {
+      window.removeEventListener('beforeunload', flushPendingSaves);
+      window.removeEventListener('pagehide', flushPendingSaves);
+      flushPendingSaves();
+    };
+  }, []);
 
   useEffect(() => {
     saveSettings(settings);
-  }, [settings]);
+    if (!settingsMountedRef.current) {
+      settingsMountedRef.current = true;
+      return;
+    }
+    if (
+      !firebaseUid ||
+      workspaceReadyUid !== firebaseUid ||
+      !initialSettingsHydratedRef.current
+    ) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void syncSettingsToFirestore(
+        firebaseUid,
+        settingsRef.current,
+        syncedSettingsJsonRef
+      ).catch((err) => {
+        setFatalFirestoreError(err instanceof Error ? err : new Error(String(err)));
+      });
+    }, 600);
+    return () => window.clearTimeout(timer);
+  }, [settings, firebaseUid, workspaceReadyUid]);
+
+  const handleConnectGoogle = useCallback(async () => {
+    await signInWithGoogle();
+  }, []);
+
+  const handleDisconnectGoogle = useCallback(async () => {
+    if (!authToken || !currentUser) {
+      await handleLogout();
+      return;
+    }
+    setWorkspaceReadyUid(null);
+    syncedOrdersMapRef.current = new Map();
+    syncedManifestsMapRef.current = new Map();
+    syncedSettingsJsonRef.current = null;
+    initialOrdersHydratedRef.current = false;
+    initialManifestsHydratedRef.current = false;
+    initialSettingsHydratedRef.current = false;
+    await signOutFirebase();
+  }, [authToken, currentUser, handleLogout]);
+
+  const handleSyncCloudNow = useCallback(async () => {
+    if (!firebaseUser) return;
+    setIsSyncingCloud(true);
+    try {
+      await ensureUserWorkspace(firebaseUser);
+      await syncOrdersDelta(firebaseUser.uid, ordersRef.current, syncedOrdersMapRef.current);
+      await syncManifestsDelta(
+        firebaseUser.uid,
+        manifestsRef.current,
+        syncedManifestsMapRef.current
+      );
+      await syncSettingsToFirestore(
+        firebaseUser.uid,
+        settingsRef.current,
+        syncedSettingsJsonRef
+      );
+    } finally {
+      setIsSyncingCloud(false);
+    }
+  }, [firebaseUser]);
 
   const showToast = useCallback((msg: string) => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
     setToastMsg(msg);
-    window.setTimeout(() => setToastMsg(null), 3200);
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastMsg(null);
+      toastTimerRef.current = null;
+    }, 3400);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
   }, []);
 
   const pushLog = useCallback((entry: Omit<ScanLogEntry, 'id' | 'timestamp'>) => {
@@ -152,13 +495,29 @@ export default function App() {
     return Array.from(new Set([...COURIER_OPTIONS, ...(settings.customCouriers ?? [])]));
   }, [settings.couriers, settings.customCouriers]);
 
+  const activeLockedPackingCourier = useMemo(() => {
+    if (packingLockMode === 'off') return null;
+    if (packingLockMode === 'auto') return autoLockedCourier;
+    return packingLockMode;
+  }, [packingLockMode, autoLockedCourier]);
+
+  const packingLockModeRef = useRef<string>(packingLockMode);
+  packingLockModeRef.current = packingLockMode;
+  const activeLockedPackingCourierRef = useRef<string | null>(activeLockedPackingCourier);
+  activeLockedPackingCourierRef.current = activeLockedPackingCourier;
+
   const handlePackingScan = useCallback(
     (
       rawCode: string,
       scanDefaults?: {
         recipientName?: string;
+        weightGrams?: number;
+        defaultWeightGrams?: number;
+        itemSummary?: string;
         paymentType?: PaymentType;
         codAmount?: number;
+        bypassCourierLock?: boolean;
+        switchLockToScanned?: boolean;
       }
     ): {
       outcome: 'success' | 'duplicate' | 'error';
@@ -166,25 +525,171 @@ export default function App() {
       orderId?: string;
       trackingNumber?: string;
       courier?: string;
+      expectedCourier?: string;
+      rejectedDifferentCourier?: boolean;
       recipientName?: string;
+      weightGrams?: number;
       paymentType?: PaymentType;
       codAmount?: number;
+      needsLabelEnrichment?: boolean;
     } => {
       const parsed = parseScannedBarcodeInput(rawCode);
       const code = parsed.trackingNumber;
       if (!code) {
-        return { outcome: 'error', message: 'Kode barcode kosong atau tidak terbaca.' };
+        playErrorBeep(settings.soundEnabled);
+        return { outcome: 'error', message: 'Kode barcode kosong atau tidak terbaca. Coba lagi.' };
       }
 
+      const fallbackCourier = allCouriers[0] || 'Lainnya';
+      let courier: CourierCode = settings.autoDetectCourier
+        ? parsed.detectedCourier
+        : fallbackCourier;
+      if (allCouriers.length > 0 && !allCouriers.includes(courier)) {
+        const detectedGroup = getCourierTheme(courier).group;
+        const matchedOwnerCourier = allCouriers.find(
+          (c) => getCourierTheme(c).group === detectedGroup
+        );
+        if (matchedOwnerCourier) {
+          courier = matchedOwnerCourier;
+        } else if (!settings.autoDetectCourier || courier === 'Lainnya') {
+          courier = fallbackCourier;
+        }
+      }
+
+      const recipientName =
+        parsed.recipientName || scanDefaults?.recipientName?.trim() || 'Pelanggan';
+      const detectedWeight =
+        parsed.weightGrams && parsed.weightGrams > 0
+          ? parsed.weightGrams
+          : scanDefaults?.weightGrams && scanDefaults.weightGrams > 0
+            ? scanDefaults.weightGrams
+            : undefined;
+      const weightGrams =
+        detectedWeight ??
+        (scanDefaults?.defaultWeightGrams && scanDefaults.defaultWeightGrams > 0
+          ? Math.round(scanDefaults.defaultWeightGrams)
+          : 500);
+      const itemSummary =
+        parsed.itemSummary || scanDefaults?.itemSummary?.trim() || 'Paket Sudah Packing';
+      const paymentType: PaymentType =
+        parsed.paymentType ??
+        scanDefaults?.paymentType ??
+        ((parsed.codAmount ?? scanDefaults?.codAmount ?? 0) > 0 ? 'cod' : 'non_cod');
+      const codAmount =
+        parsed.codAmount ?? (paymentType === 'cod' ? scanDefaults?.codAmount ?? 0 : 0);
+
+      if (scanDefaults?.switchLockToScanned) {
+        if (packingLockModeRef.current === 'auto' || packingLockModeRef.current === 'off') {
+          packingLockModeRef.current = 'auto';
+          setPackingLockMode('auto');
+          setAutoLockedCourier(courier);
+        } else {
+          packingLockModeRef.current = courier;
+          setPackingLockMode(courier);
+        }
+        activeLockedPackingCourierRef.current = courier;
+      }
+
+      const lockedTarget = scanDefaults?.bypassCourierLock
+        ? null
+        : activeLockedPackingCourierRef.current;
+
+      if (lockedTarget) {
+        const isMismatch =
+          packingLockModeRef.current === 'auto'
+            ? getCourierTheme(lockedTarget).group !== getCourierTheme(courier).group
+            : lockedTarget !== courier;
+
+        if (isMismatch) {
+          playErrorBeep(settings.soundEnabled);
+          const msg = `Beda kode ekspedisi! Scan terkunci ke ${lockedTarget}, sedangkan resi ${code} adalah ${courier} — tidak bisa langsung masuk. Coba lagi.`;
+          pushLog({ code, mode: 'packing', outcome: 'error', message: msg });
+          return {
+            outcome: 'error',
+            message: msg,
+            trackingNumber: code,
+            courier,
+            expectedCourier: lockedTarget,
+            rejectedDifferentCourier: true,
+            recipientName,
+            weightGrams,
+            paymentType,
+            codAmount,
+          };
+        }
+      }
+
+      const currentOrders = ordersRef.current;
       const normalizedKey = normalizeTrackingKey(code);
-      const existingIdx = orders.findIndex(
+      const existingIdx = currentOrders.findIndex(
         (o) =>
           o.trackingNumber.toUpperCase() === code ||
           (normalizedKey.length >= 4 && normalizeTrackingKey(o.trackingNumber) === normalizedKey)
       );
 
       if (existingIdx >= 0) {
-        const existing = orders[existingIdx];
+        const existing = currentOrders[existingIdx];
+        if (existing.status === 'unpacked') {
+          const nowIso = new Date().toISOString();
+          const updatedOrder: PackedOrder = {
+            ...existing,
+            status: 'packed',
+            packedAt: nowIso,
+            packerName: existing.packerName || settings.defaultPackerName,
+            recipientName:
+              existing.recipientName && existing.recipientName !== 'Pelanggan' && existing.recipientName !== 'Nama Penerima'
+                ? existing.recipientName
+                : recipientName,
+            weightGrams:
+              detectedWeight !== undefined ? detectedWeight : existing.weightGrams || weightGrams,
+            itemSummary:
+              existing.itemSummary && existing.itemSummary !== 'Isi Paket' && existing.itemSummary !== 'Paket Reguler'
+                ? existing.itemSummary
+                : itemSummary,
+            paymentType: existing.codAmount > 0 ? 'cod' : paymentType,
+            codAmount: existing.codAmount > 0 ? existing.codAmount : codAmount,
+          };
+
+          ordersRef.current = currentOrders.map((o) => (o.id === existing.id ? updatedOrder : o));
+          setOrders((prev) => prev.map((o) => (o.id === existing.id ? updatedOrder : o)));
+
+          if (
+            packingLockModeRef.current === 'auto' &&
+            !activeLockedPackingCourierRef.current &&
+            !scanDefaults?.bypassCourierLock
+          ) {
+            activeLockedPackingCourierRef.current = existing.courier;
+            setAutoLockedCourier(existing.courier);
+          }
+
+          playSuccessBeep(settings.soundEnabled);
+          const updatedPayType = getOrderPaymentType(updatedOrder);
+          const payLabel =
+            updatedPayType === 'cod'
+              ? updatedOrder.codAmount > 0
+                ? `COD Rp ${updatedOrder.codAmount.toLocaleString('id-ID')}`
+                : 'COD'
+              : 'Non-COD';
+          const message = `Berhasil di-packing: ${updatedOrder.trackingNumber} · ${updatedOrder.courier} · ${updatedOrder.recipientName} · ${formatWeightLabel(updatedOrder.weightGrams)} · ${payLabel}.`;
+          pushLog({ code, mode: 'packing', outcome: 'success', message });
+          return {
+            outcome: 'success',
+            message,
+            orderId: updatedOrder.id,
+            trackingNumber: updatedOrder.trackingNumber,
+            courier: updatedOrder.courier,
+            recipientName: updatedOrder.recipientName,
+            weightGrams: updatedOrder.weightGrams,
+            paymentType: updatedPayType,
+            codAmount: updatedOrder.codAmount,
+            needsLabelEnrichment:
+              (!parsed.recipientName &&
+                (updatedOrder.recipientName === 'Pelanggan' ||
+                  updatedOrder.recipientName === 'Nama Penerima')) ||
+              detectedWeight === undefined,
+          };
+        }
+
         playDuplicateBeep(settings.soundEnabled);
         const existingPayType = getOrderPaymentType(existing);
         const payLabel =
@@ -198,8 +703,8 @@ export default function App() {
             ? 'Sudah Diserahkan ke Kurir'
             : existing.status === 'queued_for_courier'
               ? 'Siap Scan Kurir'
-              : 'Sudah Packing';
-        const message = `Terdata (#${existingIdx + 1}): ${code} · ${existing.courier} · ${existing.recipientName} · ${payLabel} (${statusText}).`;
+              : 'Sudah di-packing';
+        const message = `Terdata (#${existingIdx + 1}): ${code} · ${existing.courier} · ${existing.recipientName} · ${formatWeightLabel(existing.weightGrams)} · ${payLabel} (${statusText}).`;
         pushLog({ code, mode: 'packing', outcome: 'duplicate', message });
         return {
           outcome: 'duplicate',
@@ -208,32 +713,14 @@ export default function App() {
           trackingNumber: existing.trackingNumber,
           courier: existing.courier,
           recipientName: existing.recipientName,
+          weightGrams: existing.weightGrams,
           paymentType: existingPayType,
           codAmount: existing.codAmount,
         };
       }
 
       const newId = createId('ord');
-      const fallbackCourier = allCouriers[0] || 'Lainnya';
-      let courier: CourierCode = settings.autoDetectCourier
-        ? parsed.detectedCourier
-        : fallbackCourier;
-      if (allCouriers.length > 0 && !allCouriers.includes(courier)) {
-        const detectedGroup = getCourierTheme(courier).group;
-        const matchedOwnerCourier = allCouriers.find(
-          (c) => getCourierTheme(c).group === detectedGroup
-        );
-        courier = matchedOwnerCourier ?? (allCouriers.includes('Lainnya') ? 'Lainnya' : fallbackCourier);
-      }
       const nowIso = new Date().toISOString();
-      const recipientName =
-        parsed.recipientName || scanDefaults?.recipientName?.trim() || 'Pelanggan';
-      const paymentType: PaymentType =
-        parsed.paymentType ??
-        scanDefaults?.paymentType ??
-        ((parsed.codAmount ?? scanDefaults?.codAmount ?? 0) > 0 ? 'cod' : 'non_cod');
-      const codAmount =
-        parsed.codAmount ?? (paymentType === 'cod' ? scanDefaults?.codAmount ?? 0 : 0);
 
       const newOrder: PackedOrder = {
         id: newId,
@@ -241,9 +728,9 @@ export default function App() {
         orderRef: `#${Date.now().toString().slice(-6)}`,
         courier,
         recipientName,
-        itemSummary: 'Paket Sudah Packing',
+        itemSummary,
         qty: 1,
-        weightGrams: 500,
+        weightGrams,
         codAmount,
         paymentType,
         status: 'packed',
@@ -255,7 +742,18 @@ export default function App() {
         notes: '',
       };
 
+      ordersRef.current = [newOrder, ...currentOrders];
       setOrders((prev) => [newOrder, ...prev]);
+
+      if (
+        packingLockModeRef.current === 'auto' &&
+        !activeLockedPackingCourierRef.current &&
+        !scanDefaults?.bypassCourierLock
+      ) {
+        activeLockedPackingCourierRef.current = courier;
+        setAutoLockedCourier(courier);
+      }
+
       playSuccessBeep(settings.soundEnabled);
       const payLabel =
         paymentType === 'cod'
@@ -263,7 +761,7 @@ export default function App() {
             ? `COD Rp ${codAmount.toLocaleString('id-ID')}`
             : 'COD'
           : 'Non-COD';
-      const message = `Tercatat: ${code} · ${courier} · ${recipientName} · ${payLabel}.`;
+      const message = `Tercatat: ${code} · ${courier} · ${recipientName} · ${formatWeightLabel(weightGrams)} · ${payLabel}.`;
       pushLog({ code, mode: 'packing', outcome: 'success', message });
       return {
         outcome: 'success',
@@ -272,38 +770,49 @@ export default function App() {
         trackingNumber: code,
         courier,
         recipientName,
+        weightGrams,
         paymentType,
         codAmount,
+        needsLabelEnrichment: !parsed.recipientName || detectedWeight === undefined,
       };
     },
-    [allCouriers, orders, settings.autoDetectCourier, settings.defaultPackerName, settings.soundEnabled, pushLog]
+    [allCouriers, settings.autoDetectCourier, settings.defaultPackerName, settings.soundEnabled, pushLog]
   );
 
-  const handleAddBlankRow = useCallback(() => {
-    const nowIso = new Date().toISOString();
-    const num = orders.length + 1;
-    const defaultCourier = allCouriers[0] || 'Lainnya';
-    const newOrder: PackedOrder = {
-      id: createId('ord'),
-      trackingNumber: `RESI-${String(num).padStart(4, '0')}`,
-      orderRef: `#${Date.now().toString().slice(-6)}`,
-      courier: defaultCourier,
-      recipientName: 'Nama Penerima',
-      itemSummary: 'Isi Paket',
-      qty: 1,
-      weightGrams: 500,
-      codAmount: 0,
-      paymentType: 'non_cod',
-      status: 'packed',
-      packedAt: nowIso,
-      packerName: settings.defaultPackerName,
-      manifestId: null,
-      courierName: '',
-      handedOverAt: null,
-      notes: '',
-    };
-    setOrders((prev) => [newOrder, ...prev]);
-  }, [allCouriers, orders.length, settings.defaultPackerName]);
+  const handleAddBlankRow = useCallback(
+    (count = 1) => {
+      const safeCount = Math.max(1, Math.min(25, Math.round(count)));
+      const baseTime = Date.now();
+      const defaultCourier =
+        activeLockedPackingCourierRef.current || allCouriers[0] || 'Lainnya';
+      const newRows: PackedOrder[] = [];
+      for (let i = 0; i < safeCount; i += 1) {
+        const num = ordersRef.current.length + safeCount - i;
+        const ts = new Date(baseTime - i * 1000).toISOString();
+        newRows.push({
+          id: createId('ord'),
+          trackingNumber: `RESI-${String(num).padStart(4, '0')}`,
+          orderRef: `#${String(baseTime + i).slice(-6)}`,
+          courier: defaultCourier,
+          recipientName: 'Nama Penerima',
+          itemSummary: 'Isi Paket',
+          qty: 1,
+          weightGrams: 500,
+          codAmount: 0,
+          paymentType: 'non_cod',
+          status: 'unpacked',
+          packedAt: ts,
+          packerName: settings.defaultPackerName,
+          manifestId: null,
+          courierName: '',
+          handedOverAt: null,
+          notes: '',
+        });
+      }
+      setOrders((prev) => [...newRows, ...prev]);
+    },
+    [allCouriers, settings.defaultPackerName]
+  );
 
   const handleUpdateOrder = useCallback((id: string, patch: Partial<PackedOrder>) => {
     const nowIso = new Date().toISOString();
@@ -377,8 +886,8 @@ export default function App() {
           codAmount: row.codAmount ?? 0,
           paymentType:
             row.paymentType ?? ((row.codAmount ?? 0) > 0 ? 'cod' : 'non_cod'),
-          status: 'packed',
-          packedAt: nowIso,
+          status: row.status === 'unpacked' ? 'unpacked' : 'packed',
+          packedAt: row.packedAt || nowIso,
           packerName: settings.defaultPackerName,
           manifestId: null,
           courierName: '',
@@ -405,6 +914,8 @@ export default function App() {
     setOrders([]);
     setManifests([]);
     setActiveManifestId(null);
+    setAutoLockedCourier(null);
+    activeLockedPackingCourierRef.current = null;
     showToast('Seluruh baris pesanan telah dikosongkan.');
   }, [showToast]);
 
@@ -523,12 +1034,19 @@ export default function App() {
       trackingNumber?: string;
       courier?: string;
       recipientName?: string;
+      weightGrams?: number;
       paymentType?: PaymentType;
       codAmount?: number;
     } => {
+      const currentManifests = manifestsRef.current;
+      const currentOrders = ordersRef.current;
       const parsed = parseScannedBarcodeInput(rawCode);
       const code = parsed.trackingNumber;
-      const manifest = manifests.find((m) => m.id === manifestId);
+      if (!code) {
+        playErrorBeep(settings.soundEnabled);
+        return { outcome: 'error', message: 'Kode barcode kosong atau tidak terbaca. Coba lagi.' };
+      }
+      const manifest = currentManifests.find((m) => m.id === manifestId);
       if (!manifest) {
         playErrorBeep(settings.soundEnabled);
         return { outcome: 'error', message: 'Manifest tidak ditemukan.' };
@@ -539,26 +1057,33 @@ export default function App() {
       }
 
       const normalizedKey = normalizeTrackingKey(code);
-      const manifestOrders = orders.filter((o) => manifest.orderIds.includes(o.id));
-      const matchedOrder = manifestOrders.find(
+      const manifestOrderIdSet = new Set(manifest.orderIds);
+      const matchedOrder = currentOrders.find(
         (o) =>
-          o.trackingNumber.trim().toUpperCase() === code ||
-          (normalizedKey.length >= 4 && normalizeTrackingKey(o.trackingNumber) === normalizedKey)
+          manifestOrderIdSet.has(o.id) &&
+          (o.trackingNumber.trim().toUpperCase() === code ||
+            (normalizedKey.length >= 4 && normalizeTrackingKey(o.trackingNumber) === normalizedKey))
       );
 
       if (!matchedOrder) {
         playErrorBeep(settings.soundEnabled);
-        const elsewhere = orders.find(
+        const elsewhere = currentOrders.find(
           (o) =>
             o.trackingNumber.trim().toUpperCase() === code ||
             (normalizedKey.length >= 4 && normalizeTrackingKey(o.trackingNumber) === normalizedKey)
         );
-        let msg = `Resi ${code} (${parsed.detectedCourier}) tidak ditemukan di sistem packing maupun manifest ini!`;
+        const detectedMatchesManifest = isCourierCompatible(
+          manifest.courierService,
+          parsed.detectedCourier
+        );
+        let msg = detectedMatchesManifest
+          ? `Resi ${code} (${parsed.detectedCourier}) tidak ditemukan di sistem packing maupun manifest ini! Coba lagi.`
+          : `BEDA KODE EKSPEDISI! Resi ${code} terdeteksi ${parsed.detectedCourier}, tidak bisa langsung masuk ke manifest ${manifest.courierService}! Coba lagi.`;
         if (elsewhere) {
           const sameCourierGroup = isCourierCompatible(manifest.courierService, elsewhere.courier);
           msg = sameCourierGroup
-            ? `Resi ${code} (${elsewhere.courier} · ${elsewhere.recipientName}) belum dimasukkan ke manifest ${manifest.id}!`
-            : `BEDA EKSPEDISI! Resi ${code} adalah paket ${elsewhere.courier} (${elsewhere.recipientName}), sedangkan manifest ${manifest.id} khusus untuk ${manifest.courierService}!`;
+            ? `Resi ${code} (${elsewhere.courier} · ${elsewhere.recipientName}) belum dimasukkan ke manifest ${manifest.id}! Coba lagi.`
+            : `BEDA KODE EKSPEDISI! Resi ${code} adalah paket ${elsewhere.courier} (${elsewhere.recipientName}), tidak bisa langsung masuk ke manifest ${manifest.courierService}! Coba lagi.`;
         }
         pushLog({ code, mode: 'courier', outcome: 'error', message: msg });
         return {
@@ -567,8 +1092,28 @@ export default function App() {
           trackingNumber: code,
           courier: elsewhere?.courier ?? parsed.detectedCourier,
           recipientName: elsewhere?.recipientName ?? parsed.recipientName,
+          weightGrams: elsewhere?.weightGrams ?? parsed.weightGrams,
           paymentType: elsewhere ? getOrderPaymentType(elsewhere) : parsed.paymentType,
           codAmount: elsewhere?.codAmount ?? parsed.codAmount,
+        };
+      }
+
+      if (
+        manifest.courierService !== 'Semua Ekspedisi' &&
+        !isCourierCompatible(manifest.courierService, matchedOrder.courier)
+      ) {
+        playErrorBeep(settings.soundEnabled);
+        const msg = `BEDA KODE EKSPEDISI! Resi ${matchedOrder.trackingNumber} adalah ${matchedOrder.courier}, tidak bisa langsung masuk ke manifest ${manifest.courierService}. Coba lagi.`;
+        pushLog({ code, mode: 'courier', outcome: 'error', message: msg });
+        return {
+          outcome: 'error',
+          message: msg,
+          trackingNumber: matchedOrder.trackingNumber,
+          courier: matchedOrder.courier,
+          recipientName: matchedOrder.recipientName,
+          weightGrams: matchedOrder.weightGrams,
+          paymentType: getOrderPaymentType(matchedOrder),
+          codAmount: matchedOrder.codAmount,
         };
       }
 
@@ -582,7 +1127,7 @@ export default function App() {
 
       if (manifest.scannedTrackingNumbers.includes(matchedOrder.trackingNumber)) {
         playDuplicateBeep(settings.soundEnabled);
-        const msg = `Scan ganda: ${matchedOrder.trackingNumber} · ${matchedOrder.courier} · ${matchedOrder.recipientName} (${payLabel}).`;
+        const msg = `Scan ganda: ${matchedOrder.trackingNumber} · ${matchedOrder.courier} · ${matchedOrder.recipientName} · ${formatWeightLabel(matchedOrder.weightGrams)} (${payLabel}).`;
         pushLog({ code, mode: 'courier', outcome: 'duplicate', message: msg });
         return {
           outcome: 'duplicate',
@@ -590,15 +1135,35 @@ export default function App() {
           trackingNumber: matchedOrder.trackingNumber,
           courier: matchedOrder.courier,
           recipientName: matchedOrder.recipientName,
+          weightGrams: matchedOrder.weightGrams,
           paymentType: payType,
           codAmount: matchedOrder.codAmount,
         };
       }
 
       const nowIso = new Date().toISOString();
+      manifestsRef.current = currentManifests.map((m) =>
+        m.id === manifestId
+          ? {
+              ...m,
+              scannedTrackingNumbers: [...m.scannedTrackingNumbers, matchedOrder.trackingNumber],
+            }
+          : m
+      );
+      ordersRef.current = currentOrders.map((o) =>
+        o.id === matchedOrder.id
+          ? {
+              ...o,
+              status: 'handed_over',
+              courierName: manifest.courierPersonName,
+              handedOverAt: nowIso,
+            }
+          : o
+      );
+
       setManifests((prev) =>
         prev.map((m) =>
-          m.id === manifestId
+          m.id === manifestId && !m.scannedTrackingNumbers.includes(matchedOrder.trackingNumber)
             ? {
                 ...m,
                 scannedTrackingNumbers: [...m.scannedTrackingNumbers, matchedOrder.trackingNumber],
@@ -621,7 +1186,7 @@ export default function App() {
       );
 
       playSuccessBeep(settings.soundEnabled);
-      const msg = `Terverifikasi: ${matchedOrder.trackingNumber} · ${matchedOrder.courier} · ${matchedOrder.recipientName} · ${payLabel}.`;
+      const msg = `Terverifikasi: ${matchedOrder.trackingNumber} · ${matchedOrder.courier} · ${matchedOrder.recipientName} · ${formatWeightLabel(matchedOrder.weightGrams)} · ${payLabel}.`;
       pushLog({ code, mode: 'courier', outcome: 'success', message: msg });
       return {
         outcome: 'success',
@@ -629,11 +1194,12 @@ export default function App() {
         trackingNumber: matchedOrder.trackingNumber,
         courier: matchedOrder.courier,
         recipientName: matchedOrder.recipientName,
+        weightGrams: matchedOrder.weightGrams,
         paymentType: payType,
         codAmount: matchedOrder.codAmount,
       };
     },
-    [manifests, orders, settings.soundEnabled, pushLog]
+    [settings.soundEnabled, pushLog]
   );
 
   const handleVerifyAllInManifest = useCallback(
@@ -985,38 +1551,36 @@ export default function App() {
     showToast('Data contoh berhasil dimuat ulang.');
   }, [showToast]);
 
-  if (!authToken || !currentUser) {
-    if (authLoadError) {
-      return (
-        <div className="min-h-screen bg-slate-50 flex items-center justify-center px-4">
-          <div className="max-w-sm w-full bg-white border border-slate-200 rounded-xl p-6 text-center space-y-3">
-            <Lock className="h-8 w-8 text-slate-400 mx-auto" />
-            <p className="text-sm font-semibold text-slate-900">{authLoadError}</p>
-            <button
-              type="button"
-              onClick={() => void refreshAuthStatus()}
-              className="px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800"
-            >
-              Coba Lagi
-            </button>
-          </div>
-        </div>
-      );
-    }
-    if (!authStatus) {
+  if (fatalFirestoreError) {
+    throw fatalFirestoreError;
+  }
+
+  const isAuthenticated = Boolean((authToken && currentUser) || firebaseUser);
+
+  if (!isAuthenticated) {
+    if (!firebaseAuthReady || (!authStatus && !authLoadError)) {
       return (
         <div className="min-h-screen bg-slate-50 flex items-center justify-center px-4">
           <div className="text-xs font-medium text-slate-500">Memeriksa sesi login...</div>
         </div>
       );
     }
-    return <LoginScreen status={authStatus} onAuthenticated={handleAuthenticated} />;
+    return (
+      <LoginScreen
+        status={authStatus}
+        onAuthenticated={handleAuthenticated}
+        onGoogleAuthenticated={() => setActiveTab('packing')}
+      />
+    );
   }
+
+  const activeUserLabel =
+    currentUser?.displayName ?? firebaseUser?.displayName ?? firebaseUser?.email ?? 'Akun';
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
       {/* Strict 3-Zone Top Bar Contract */}
-      <header className="no-print sticky top-0 z-30 bg-white border-b border-slate-200 px-4 sm:px-6 h-14 flex items-center justify-between gap-6">
+      <header className="no-print sticky top-0 z-30 bg-white border-b border-slate-200 px-4 sm:px-6 h-14 flex items-center justify-between gap-4 sm:gap-8">
         <a
           href="#top"
           onClick={(e) => {
@@ -1052,12 +1616,12 @@ export default function App() {
           ))}
         </nav>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-3 shrink-0">
           <button
             type="button"
             onClick={() => void handleLogout()}
-            title={`Keluar (${currentUser.displayName})`}
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-600 bg-white border border-slate-200 rounded-md hover:bg-slate-50 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0"
+            title={`Keluar (${activeUserLabel})`}
+            className="inline-flex items-center gap-1.5 px-2 py-1.5 text-xs font-medium text-slate-500 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0"
           >
             <LogOut className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">Keluar</span>
@@ -1094,6 +1658,16 @@ export default function App() {
             orders={orders}
             couriers={allCouriers}
             autoFocusScanner={settings.autoFocusScanner}
+            soundEnabled={settings.soundEnabled}
+            packingLockMode={packingLockMode}
+            activeLockedCourier={activeLockedPackingCourier}
+            onChangePackingLockMode={(mode) => {
+              setPackingLockMode(mode);
+              if (mode === 'auto' || mode === 'off') {
+                setAutoLockedCourier(null);
+              }
+            }}
+            onResetAutoLock={() => setAutoLockedCourier(null)}
             recentLogs={recentLogs}
             onScanBarcode={handlePackingScan}
             onAddBlankRow={handleAddBlankRow}
@@ -1120,6 +1694,7 @@ export default function App() {
             manifests={manifests}
             orders={orders}
             activeManifestId={activeManifestId}
+            soundEnabled={settings.soundEnabled}
             onSelectManifest={setActiveManifestId}
             onCourierScan={handleCourierScan}
             onVerifyAllInManifest={handleVerifyAllInManifest}
@@ -1165,6 +1740,11 @@ export default function App() {
             couriers={allCouriers}
             authToken={authToken}
             currentUser={currentUser}
+            firebaseUser={firebaseUser}
+            isSyncingCloud={isSyncingCloud}
+            onConnectGoogle={handleConnectGoogle}
+            onDisconnectGoogle={handleDisconnectGoogle}
+            onSyncCloudNow={handleSyncCloudNow}
             onSessionUpdated={handleAuthenticated}
             onLogout={() => void handleLogout()}
             onSaveCouriers={handleSaveCouriers}
@@ -1210,21 +1790,38 @@ export default function App() {
                   ? 'Pindai barcode resi pada paket untuk verifikasi serah terima kurir.'
                   : 'Pindai barcode resi pada paket yang sudah selesai di-packing.'
               }
-              onScan={(code) => {
+              lockNotice={
+                cameraMode === 'packing'
+                  ? activeLockedPackingCourier
+                    ? `Kunci Ekspedisi: ${activeLockedPackingCourier}`
+                    : packingLockMode === 'off'
+                      ? 'Mode Campur (Semua Ekspedisi)'
+                      : 'Kunci Otomatis: Mengikuti scan pertama'
+                  : targetManifest
+                    ? `Manifest: ${targetManifest.courierService}`
+                    : null
+              }
+              soundEnabled={settings.soundEnabled}
+              onEnrichOrder={cameraMode === 'packing' ? handleUpdateOrder : undefined}
+              onScan={(code, scanDefaults) => {
                 if (cameraMode === 'packing') {
-                  const res = handlePackingScan(code);
+                  const res = handlePackingScan(code, scanDefaults);
                   return {
                     outcome: res.outcome,
                     message: res.message,
+                    orderId: res.orderId,
                     trackingNumber: res.trackingNumber,
                     courier: res.courier,
                     recipientName: res.recipientName,
+                    weightGrams: res.weightGrams,
                     paymentType: res.paymentType,
                     codAmount: res.codAmount,
+                    needsLabelEnrichment: res.needsLabelEnrichment,
                   };
                 }
                 if (cameraMode === 'courier-barcode') {
                   if (!targetManifest) {
+                    playErrorBeep(settings.soundEnabled);
                     return {
                       outcome: 'error',
                       message: 'Belum ada manifest aktif. Buat manifest serah terima terlebih dahulu.',
@@ -1238,6 +1835,7 @@ export default function App() {
                     trackingNumber: res.trackingNumber,
                     courier: res.courier,
                     recipientName: res.recipientName,
+                    weightGrams: res.weightGrams,
                     paymentType: res.paymentType,
                     codAmount: res.codAmount,
                   };
